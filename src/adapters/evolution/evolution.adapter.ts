@@ -257,7 +257,7 @@ export class EvolutionAdapter implements WhatsAppProvider {
       'delete',
       ctx.providerUrl,
       ctx.providerApiKey,
-      `/instance/delete/${instanceName}`,
+      `/instance/delete/${encodeURIComponent(instanceName)}`,
       undefined,
       undefined,
       ctx.execution

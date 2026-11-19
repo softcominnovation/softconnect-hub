@@ -98,7 +98,18 @@ export class EvolutionRecoveryService
         OR: [{ leaseExpiresAt: null }, { leaseExpiresAt: { lte: new Date() } }],
       };
       const rows = await this.prisma.instanceProvisioning.findMany({
-        where: { ...due, state: { in: OPEN_PROVISIONING_STATES } },
+        where: {
+          ...due,
+          state: { in: OPEN_PROVISIONING_STATES },
+          AND: [
+            {
+              OR: [
+                { errorCode: null },
+                { errorCode: { not: 'admin_delete_unconfirmed' } },
+              ],
+            },
+          ],
+        },
         orderBy: [{ updatedAt: 'asc' }, { id: 'asc' }],
         take: 5,
       });
@@ -150,6 +161,9 @@ export class EvolutionRecoveryService
       ticket = claimed ?? (await this.claim(id, execution));
       if (!ticket) return;
       const evidence = readEvidence(ticket.outcomeEvidence);
+      // An interrupted administrative DELETE needs a fresh observation and
+      // confirmation. Recovery must not adopt or delete a replacement session.
+      if (evidence.deletion) return;
       if (
         !ticket.instanceId &&
         !ticket.providerInstanceId &&

@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Injectable,
   ConflictException,
   NotFoundException,
@@ -11,6 +12,7 @@ import { AppConfig } from '../../../config/config.schema';
 import { AdminActivityService } from '../activity/activity.service';
 import { CreateUserDto } from './dto/create-user.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
+import { requireActiveSuperAdmin } from '../../../auth/super-admin.guard';
 
 const SAFE_SELECT = {
   id: true,
@@ -72,6 +74,8 @@ export class AdminUsersService {
     actorId?: string,
     ip?: string,
   ): Promise<{ id: string }> {
+    if (dto.type === 'super-admin')
+      await requireActiveSuperAdmin(this.prisma, actorId);
     const existing = await this.prisma.adminUser.findUnique({
       where: { email: dto.email },
     });
@@ -105,9 +109,20 @@ export class AdminUsersService {
   }
 
   async update(id: string, dto: UpdateUserDto, actorId?: string, ip?: string) {
-    await this.assertExists(id);
+    if (dto.type !== undefined && typeof dto.type !== 'string')
+      throw new BadRequestException('Tipo de usuário inválido');
+    if (dto.isActive !== undefined && typeof dto.isActive !== 'boolean')
+      throw new BadRequestException('Estado de usuário inválido');
+    const current = await this.assertExists(id);
+    const retainingTypeOnActivation =
+      dto.isActive === true && dto.type === undefined;
+    if (
+      dto.type === 'super-admin' ||
+      (retainingTypeOnActivation && current.type === 'super-admin')
+    )
+      await requireActiveSuperAdmin(this.prisma, actorId);
     const user = await this.prisma.adminUser.update({
-      where: { id },
+      where: { id, ...(retainingTypeOnActivation && { type: current.type }) },
       data: {
         ...(dto.name !== undefined && { name: dto.name }),
         ...(dto.type !== undefined && { type: dto.type }),
@@ -135,10 +150,11 @@ export class AdminUsersService {
     return { ok: true };
   }
 
-  private async assertExists(id: string): Promise<void> {
+  private async assertExists(id: string) {
     const user = await this.prisma.adminUser.findUnique({ where: { id } });
     if (!user) {
       throw new NotFoundException(`AdminUser ${id} not found`);
     }
+    return user;
   }
 }

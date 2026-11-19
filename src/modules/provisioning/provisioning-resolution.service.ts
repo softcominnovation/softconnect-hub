@@ -5,11 +5,13 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { InstanceProvisioning, Prisma } from '@prisma/client';
+import { InstanceProvisioning, Prisma, VpsProvider } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { readEvidence } from '../../common/create-outcome';
+import { hashSHA256 } from '../../common/crypto.util';
 import { QrRequestContext } from '../../common/qr-request-context';
 import { PrismaService } from '../../prisma/prisma.service';
+import { canonicalEvolutionEndpoint } from '../../prisma/evolution-identity';
 import { AdapterResolverService } from '../../providers/adapter-resolver.service';
 import {
   advanceOccupancy,
@@ -23,7 +25,10 @@ import { EvolutionRecoveryService } from './evolution-recovery.service';
 
 export interface ResolutionInput {
   expectedRevision: number;
-  action: 'reconcile' | 'release_absent';
+  action: 'reconcile' | 'release_absent' | 'delete_remote';
+  confirmedName?: string;
+  expectedRemoteId?: string;
+  expectedProviderRevision?: number;
   reason: string;
   acknowledgeUncertainOutcome?: boolean;
   confirmExecutorsDrained?: boolean;
@@ -59,7 +64,7 @@ export class ProvisioningResolutionService {
         ? [
             'reconcile',
             ...(row.state === 'uncertain' && !row.instanceId
-              ? ['release_absent']
+              ? ['release_absent', 'delete_remote']
               : []),
           ]
         : [],
@@ -94,42 +99,143 @@ export class ProvisioningResolutionService {
   private async noLocalConflict(
     tx: Prisma.TransactionClient,
     row: InstanceProvisioning,
+    observedId?: string,
   ) {
+    const remoteId = observedId ?? this.recordedId(row);
     const identities = [
       { productId: row.productId, instanceName: row.instanceName },
       { vpsProviderId: row.vpsProviderId, instanceName: row.instanceName },
+      ...(remoteId
+        ? [{ vpsProviderId: row.vpsProviderId, providerInstanceId: remoteId }]
+        : []),
     ];
-    const remoteId =
-      row.providerInstanceId ??
-      readEvidence(row.outcomeEvidence).create?.remoteId;
     if (
       row.instanceId ||
       (await tx.instance.findFirst({
         where: {
-          OR: [
-            ...identities,
-            ...(remoteId
-              ? [
-                  {
-                    vpsProviderId: row.vpsProviderId,
-                    providerInstanceId: remoteId,
-                  },
-                ]
-              : []),
-          ],
+          OR: identities,
         },
       })) ||
       (await tx.instanceProvisioning.findFirst({
         where: {
           id: { not: row.id },
           state: { in: OPEN_PROVISIONING_STATES },
-          OR: identities,
+          OR: [
+            ...identities,
+            ...(remoteId
+              ? ['create', 'deletion'].map((key) => ({
+                  vpsProviderId: row.vpsProviderId,
+                  outcomeEvidence: {
+                    path: [key, 'remoteId'],
+                    equals: remoteId,
+                  },
+                }))
+              : []),
+          ],
         },
       }))
     )
       throw new ConflictException(
         'Há identidade ou operação associada; reconcilie a instância',
       );
+  }
+
+  private recordedId(row: InstanceProvisioning) {
+    const evidence = readEvidence(row.outcomeEvidence);
+    return (
+      row.providerInstanceId ??
+      evidence.deletion?.remoteId ??
+      evidence.create?.remoteId
+    );
+  }
+
+  private budget() {
+    const ms = Math.min(
+      this.config.get<number>('EVOLUTION_RECOVERY_TIMEOUT_MS', 30000),
+      Math.max(1000, this.config.get<number>('PROXY_TIMEOUT_MS', 15000) - 2000),
+    );
+    return new QrRequestContext(ms, ms);
+  }
+
+  private async observe(
+    row: InstanceProvisioning,
+    provider: VpsProvider,
+    execution: QrRequestContext,
+  ) {
+    const adapter = this.adapters.resolve(provider.adapterType);
+    const remote = normalizeInventory(
+      await adapter.fetchInstances(
+        this.provisioning.context(provider, execution),
+      ),
+    );
+    const recorded = this.recordedId(row);
+    const matches = remote.filter(
+      (item) =>
+        item.instanceName === row.instanceName ||
+        (!!recorded && item.providerInstanceId === recorded),
+    );
+    const session = matches[0];
+    if (
+      matches.length > 1 ||
+      (session &&
+        (session.instanceName !== row.instanceName ||
+          !session.providerInstanceId ||
+          (recorded && session.providerInstanceId !== recorded)))
+    ) {
+      throw new ConflictException(
+        'Identidade remota mudou ou está incompleta. Revise a sessão na Evolution.',
+      );
+    }
+    return session ?? null;
+  }
+
+  async inspect(providerId: string, id: string) {
+    const row = await this.prisma.instanceProvisioning.findFirst({
+      where: { id, vpsProviderId: providerId },
+      include: { vpsProvider: true },
+    });
+    if (!row) throw new NotFoundException('Provisionamento não encontrado');
+    if (row.state !== 'uncertain' || row.instanceId)
+      throw new ConflictException(
+        'Esta pendência não admite liberação manual.',
+      );
+    const remote = await this.observe(row, row.vpsProvider, this.budget());
+    return {
+      revision: row.revision,
+      providerRevision: row.vpsProvider.configurationRevision,
+      remote,
+    };
+  }
+
+  private async checkSnapshot(
+    tx: Prisma.TransactionClient,
+    ticket: InstanceProvisioning,
+    provider: VpsProvider,
+    execution: QrRequestContext,
+    remoteId?: string,
+  ) {
+    await lockProduct(tx, ticket.productId);
+    const current = await lockProvider(tx, provider.id);
+    const row = await tx.instanceProvisioning.findUniqueOrThrow({
+      where: { id: ticket.id },
+    });
+    if (
+      row.revision !== ticket.revision ||
+      row.leaseOwner !== ticket.leaseOwner ||
+      row.state !== 'uncertain' ||
+      !row.leaseExpiresAt ||
+      row.leaseExpiresAt.getTime() <= Date.now() ||
+      current.configurationRevision !== provider.configurationRevision ||
+      current.occupancyRevision !== provider.occupancyRevision ||
+      current.providerUrl !== provider.providerUrl ||
+      current.providerApiKey !== provider.providerApiKey
+    )
+      throw new ConflictException(
+        'Estado alterado durante consulta; repita a verificação',
+      );
+    await this.noLocalConflict(tx, row, remoteId);
+    execution.assertActive();
+    return row;
   }
 
   async resolve(
@@ -143,11 +249,7 @@ export class ProvisioningResolutionService {
     });
     if (!candidate)
       throw new NotFoundException('Provisionamento não encontrado');
-    const budget = Math.min(
-      this.config.get<number>('EVOLUTION_RECOVERY_TIMEOUT_MS', 30000),
-      Math.max(1000, this.config.get<number>('PROXY_TIMEOUT_MS', 15000) - 2000),
-    );
-    const execution = new QrRequestContext(budget, budget);
+    const execution = this.budget();
     const claimed = await this.prisma.$transaction(async (tx) => {
       await lockProduct(tx, candidate.productId);
       const provider = await lockProvider(tx, providerId);
@@ -168,7 +270,26 @@ export class ProvisioningResolutionService {
       )
         throw new ConflictException('Há executor ativo; aguarde sua conclusão');
       const evidence = readEvidence(row.outcomeEvidence);
-      if (input.action === 'release_absent') {
+      if (
+        evidence.deletion &&
+        (input.action === 'reconcile' ||
+          evidence.deletion.endpointHash !==
+            hashSHA256(
+              canonicalEvolutionEndpoint(provider.providerUrl) ?? '',
+            ) ||
+          Date.parse(evidence.deletion.deadlineAt) > Date.now())
+      )
+        throw new ConflictException(
+          'Exclusão anterior em verificação. Consulte a sessão antes de resolver.',
+        );
+      if (input.action !== 'reconcile') {
+        if (
+          input.expectedProviderRevision !== undefined &&
+          provider.configurationRevision !== input.expectedProviderRevision
+        )
+          throw new ConflictException(
+            'Configuração da Evolution alterada. Consulte a sessão novamente.',
+          );
         if (row.state !== 'uncertain' || !input.acknowledgeUncertainOutcome)
           throw new ConflictException(
             'A resolução exige pendência incerta e confirmação explícita',
@@ -180,7 +301,21 @@ export class ProvisioningResolutionService {
           throw new ConflictException(
             'Confirme a drenagem dos executores antigos',
           );
-        await this.noLocalConflict(tx, row);
+        if (
+          input.action === 'delete_remote' &&
+          (!input.expectedRemoteId ||
+            input.confirmedName !== row.instanceName ||
+            input.expectedProviderRevision === undefined ||
+            ['.', '..'].includes(row.instanceName))
+        )
+          throw new ConflictException(
+            'Nome ou provedor diferente do confirmado. Consulte a sessão novamente.',
+          );
+        await this.noLocalConflict(
+          tx,
+          row,
+          input.action === 'delete_remote' ? input.expectedRemoteId : undefined,
+        );
       }
       execution.assertActive();
       const ticket = await tx.instanceProvisioning.update({
@@ -209,53 +344,86 @@ export class ProvisioningResolutionService {
       });
       return { ticket, provider };
     });
-    const { ticket, provider } = claimed;
+    let { ticket } = claimed;
+    const { provider } = claimed;
     try {
       if (input.action === 'reconcile') {
         await this.recovery.recover(id, ticket, execution);
       } else {
-        const remote = normalizeInventory(
+        let remote = await this.observe(ticket, provider, execution);
+        if (input.action === 'delete_remote') {
+          const remoteId = input.expectedRemoteId;
+          if (!remoteId || remote?.providerInstanceId !== remoteId)
+            throw new ConflictException(
+              'A sessão confirmada mudou ou já está ausente. Consulte novamente.',
+            );
+          ticket = await this.prisma.$transaction(async (tx) => {
+            const row = await this.checkSnapshot(
+              tx,
+              ticket,
+              provider,
+              execution,
+              remoteId,
+            );
+            const endpoint = canonicalEvolutionEndpoint(provider.providerUrl);
+            const others = await tx.vpsProvider.findMany({
+              where: { id: { not: provider.id } },
+              select: { providerUrl: true },
+            });
+            if (
+              !endpoint ||
+              others.some(
+                (other) =>
+                  canonicalEvolutionEndpoint(other.providerUrl) === endpoint,
+              )
+            )
+              throw new ConflictException(
+                'Endereço da Evolution ambíguo. Exclusão recusada.',
+              );
+            return tx.instanceProvisioning.update({
+              where: { id },
+              data: {
+                outcomeEvidence: {
+                  ...readEvidence(row.outcomeEvidence),
+                  deletion: {
+                    remoteId,
+                    providerRevision: provider.configurationRevision,
+                    endpointHash: hashSHA256(endpoint),
+                    actor,
+                    reason: input.reason,
+                    observedAt: new Date().toISOString(),
+                    deadlineAt: new Date(
+                      Date.now() + execution.remainingMs,
+                    ).toISOString(),
+                  },
+                },
+                errorCode: 'admin_delete_unconfirmed',
+                revision: { increment: 1 },
+              },
+            });
+          });
+          execution.assertActive();
           await this.adapters
             .resolve(provider.adapterType)
-            .fetchInstances(this.provisioning.context(provider, execution)),
-        );
-        const remoteId =
-          ticket.providerInstanceId ??
-          readEvidence(ticket.outcomeEvidence).create?.remoteId;
-        if (
-          remote.some(
-            (row) =>
-              row.instanceName === ticket.instanceName ||
-              (remoteId && row.providerInstanceId === remoteId),
-          )
-        )
+            .deleteInstance(
+              this.provisioning.context(provider, execution),
+              ticket.instanceName,
+            );
+          remote = await this.observe(ticket, provider, execution);
+        }
+        if (remote)
           throw new ConflictException(
             'Instância presente na Evolution; liberação recusada',
           );
         execution.assertActive();
         await this.prisma.$transaction(async (tx) => {
-          await lockProduct(tx, ticket.productId);
-          const currentProvider = await lockProvider(tx, providerId);
-          const row = await tx.instanceProvisioning.findUniqueOrThrow({
-            where: { id },
+          const row = await this.checkSnapshot(tx, ticket, provider, execution);
+          await tx.evolutionInventoryEntry.deleteMany({
+            where: {
+              vpsProviderId: providerId,
+              instanceName: ticket.instanceName,
+            },
           });
-          if (
-            row.revision !== ticket.revision ||
-            row.leaseOwner !== ticket.leaseOwner ||
-            row.state !== 'uncertain' ||
-            !row.leaseExpiresAt ||
-            row.leaseExpiresAt.getTime() <= Date.now() ||
-            currentProvider.configurationRevision !==
-              provider.configurationRevision ||
-            currentProvider.occupancyRevision !== provider.occupancyRevision ||
-            currentProvider.providerUrl !== provider.providerUrl ||
-            currentProvider.providerApiKey !== provider.providerApiKey
-          )
-            throw new ConflictException(
-              'Estado alterado durante consulta; repita a verificação',
-            );
-          await this.noLocalConflict(tx, row);
-          execution.assertActive();
           await tx.instanceProvisioning.update({
             where: { id },
             data: {

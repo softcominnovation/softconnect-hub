@@ -104,6 +104,36 @@ describe('AdminUsersService', () => {
     });
   });
 
+  it('requires an active Super Admin to grant or reactivate the highest role', async () => {
+    mockPrisma.adminUser.findUnique.mockImplementation(
+      ({ where }: { where: { id: string } }) =>
+        Promise.resolve(
+          where.id === 'target'
+            ? { type: 'super-admin', isActive: false }
+            : { type: 'admin', isActive: true },
+        ),
+    );
+    await expect(
+      service.create(
+        {
+          name: 'A',
+          email: 'a@test.com',
+          password: 'secret',
+          type: 'super-admin',
+        },
+        'actor',
+      ),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(
+      service.update('target', { type: 'super-admin' }, 'actor'),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(
+      service.update('target', { isActive: true }, 'actor'),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    expect(mockPrisma.adminUser.create).not.toHaveBeenCalled();
+    expect(mockPrisma.adminUser.update).not.toHaveBeenCalled();
+  });
+
   describe('deactivate', () => {
     it('should set isActive to false', async () => {
       mockPrisma.adminUser.findUnique.mockResolvedValue({ id: 'user-1' });

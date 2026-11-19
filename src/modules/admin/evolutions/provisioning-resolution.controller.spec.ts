@@ -5,12 +5,14 @@ import {
   NestFastifyApplication,
 } from '@nestjs/platform-fastify';
 import { JwtGuard } from '../../../auth/jwt.guard';
+import { PrismaService } from '../../../prisma/prisma.service';
 import { ProvisioningResolutionService } from '../../provisioning/provisioning-resolution.service';
 import { ProvisioningResolutionController } from './provisioning-resolution.controller';
 
 describe('Provisioning administrative HTTP contract', () => {
   let app: NestFastifyApplication;
-  const service = { list: jest.fn(), resolve: jest.fn() };
+  const service = { list: jest.fn(), inspect: jest.fn(), resolve: jest.fn() };
+  const account = jest.fn();
   const prefix =
     '/admin/evolutions/11111111-1111-4111-8111-111111111111/provisioning';
   const url = prefix + '/22222222-2222-4222-8222-222222222222/resolve';
@@ -20,6 +22,10 @@ describe('Provisioning administrative HTTP contract', () => {
       controllers: [ProvisioningResolutionController],
       providers: [
         { provide: ProvisioningResolutionService, useValue: service },
+        {
+          provide: PrismaService,
+          useValue: { adminUser: { findUnique: account } },
+        },
       ],
     })
       .overrideGuard(JwtGuard)
@@ -29,9 +35,18 @@ describe('Provisioning administrative HTTP contract', () => {
             headers: Record<string, string>;
             admin?: { sub: string };
           }>();
-          if (request.headers.authorization !== headers.authorization)
+          if (
+            ![headers.authorization, 'Bearer machine'].includes(
+              request.headers.authorization,
+            )
+          )
             throw new UnauthorizedException();
-          request.admin = { sub: 'fixture-admin' };
+          request.admin = {
+            sub:
+              request.headers.authorization === 'Bearer machine'
+                ? 'admin'
+                : 'fixture-admin',
+          };
           return true;
         },
       })
@@ -45,10 +60,49 @@ describe('Provisioning administrative HTTP contract', () => {
   });
   beforeEach(() => {
     jest.clearAllMocks();
+    account.mockResolvedValue({ type: 'super-admin', isActive: true });
     service.list.mockResolvedValue({ items: [], nextCursor: null });
     service.resolve.mockResolvedValue({ state: 'released', revision: 4 });
   });
   afterAll(() => app.close());
+  it.each([
+    { type: 'admin', isActive: true },
+    { type: 'user', isActive: true },
+    { type: 'super-admin', isActive: false },
+    null,
+  ])('denies list, remote inspection and resolution for %j', async (user) => {
+    account.mockResolvedValue(user);
+    expect(
+      (await app.inject({ method: 'GET', url: prefix, headers })).statusCode,
+    ).toBe(403);
+    expect(
+      (
+        await app.inject({
+          method: 'GET',
+          url: url.replace('/resolve', '/remote'),
+          headers,
+        })
+      ).statusCode,
+    ).toBe(403);
+    expect(
+      (await app.inject({ method: 'POST', url, headers, payload: {} }))
+        .statusCode,
+    ).toBe(403);
+    expect(service.resolve).not.toHaveBeenCalled();
+  });
+  it('rejects service credentials even when accounts with elevated privileges exist', async () => {
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url,
+          headers: { authorization: 'Bearer machine' },
+          payload: {},
+        })
+      ).statusCode,
+    ).toBe(403);
+    expect(account).not.toHaveBeenCalled();
+  });
   it('requires administrative authentication; product key alone does not pass the guard', async () => {
     expect(
       (
@@ -91,6 +145,12 @@ describe('Provisioning administrative HTTP contract', () => {
       { action: 'release_absent', expectedRevision: 1, reason: 'inspect' },
       { action: 'reconcile', expectedRevision: -1, reason: 'inspect' },
       { action: 'reconcile', expectedRevision: 1, reason: '' },
+      {
+        action: 'delete_remote',
+        expectedRevision: 3,
+        reason: 'checked',
+        acknowledgeUncertainOutcome: true,
+      },
       {
         action: 'reconcile',
         expectedRevision: 1,

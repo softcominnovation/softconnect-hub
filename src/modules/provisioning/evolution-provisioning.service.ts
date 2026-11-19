@@ -624,6 +624,7 @@ export class EvolutionProvisioningService {
         return;
       const evidence = readEvidence(row.outcomeEvidence);
       const noInstance =
+        !evidence.deletion &&
         !row.instanceId &&
         !row.providerInstanceId &&
         row.state !== 'cleanup_pending';
