@@ -20,7 +20,6 @@ import {
 } from '@nestjs/swagger';
 import { z } from 'zod';
 import { JwtGuard } from '../../../auth/jwt.guard';
-import { SuperAdminGuard } from '../../../auth/super-admin.guard';
 import { ProvisioningResolutionService } from '../../provisioning/provisioning-resolution.service';
 import type { ResolutionInput } from '../../provisioning/provisioning-resolution.service';
 import { EvolutionInputPipe } from './evolution.dto';
@@ -61,8 +60,7 @@ export const provisioningQuerySchema = z
 
 @ApiTags('Admin — Provisioning resolution')
 @ApiBearerAuth()
-@UseGuards(JwtGuard, SuperAdminGuard)
-@ApiResponse({ status: 403, description: 'Requer uma conta Super Admin ativa' })
+@UseGuards(JwtGuard)
 @ApiResponse({
   status: 409,
   description:
@@ -146,8 +144,13 @@ export class ProvisioningResolutionController {
     @Param('providerId', ParseUUIDPipe) providerId: string,
     @Param('provisioningId', ParseUUIDPipe) id: string,
     @Body(new EvolutionInputPipe(resolutionSchema)) input: ResolutionInput,
-    @Req() request: { admin: { sub: string } },
+    @Req() request: { admin: { sub?: string } },
   ) {
-    return this.service.resolve(providerId, id, input, request.admin.sub);
+    return this.service.resolve(
+      providerId,
+      id,
+      input,
+      request.admin.sub ?? 'authenticated-admin',
+    );
   }
 }
