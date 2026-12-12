@@ -1,4 +1,5 @@
 import { CreateTrace } from '../../common/create-trace';
+import { writeConsoleEvent } from '../../common/console-event';
 import {
   BadGatewayException,
   BadRequestException,
@@ -294,15 +295,13 @@ export class InstanceService {
               'warn',
             );
           else if (applied.proxyFailure)
-            this.logger.warn(
-              JSON.stringify({
-                event: 'instance_default_proxy_unconfirmed',
-                productId: product.productId,
-                providerId: provider.id,
-                instanceId: instance.id,
-                reason: applied.proxyFailure,
-              }),
-            );
+            writeConsoleEvent(this.logger, 'warn', {
+              event: 'instance_default_proxy_unconfirmed',
+              productId: product.productId,
+              providerId: provider.id,
+              instanceId: instance.id,
+              reason: applied.proxyFailure,
+            });
         } catch (error) {
           this.checkQrInterruption(execution, error);
           if (isProviderTimeoutError(error))
@@ -374,16 +373,14 @@ export class InstanceService {
               'warn',
             );
           else if (applied.proxyFailure)
-            this.logger.warn(
-              JSON.stringify({
-                event: 'instance_default_proxy_unconfirmed',
-                productId: product.productId,
-                providerId: provider.id,
-                instanceId: instance.id,
-                reason: applied.proxyFailure,
-                ...applied.proxyDiagnostics,
-              }),
-            );
+            writeConsoleEvent(this.logger, 'warn', {
+              event: 'instance_default_proxy_unconfirmed',
+              productId: product.productId,
+              providerId: provider.id,
+              instanceId: instance.id,
+              reason: applied.proxyFailure,
+              ...applied.proxyDiagnostics,
+            });
         } catch {
           if (!execution.signal.aborted && trace)
             trace.emit(
@@ -439,9 +436,10 @@ export class InstanceService {
       };
       if (trace) trace.emit('instance_create_failed', details, 'error');
       else
-        this.logger.error(
-          JSON.stringify({ event: 'instance_create_failed', ...details }),
-        );
+        writeConsoleEvent(this.logger, 'error', {
+          event: 'instance_create_failed',
+          ...details,
+        });
       throw error;
     } finally {
       clearTimeout(deadline);

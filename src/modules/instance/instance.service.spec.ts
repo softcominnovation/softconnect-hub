@@ -1,6 +1,7 @@
 import { EvolutionProvisioningService } from '../provisioning/evolution-provisioning.service';
 import { EvolutionInventoryService } from '../provisioning/evolution-inventory.service';
 import { provisionPersistence } from '../../../test/support/provisioning-prisma.fixture';
+import { parseConsoleEvent } from '../../../test/support/console-event';
 import {
   BadGatewayException,
   BadRequestException,
@@ -540,15 +541,15 @@ describe('InstanceService — delete/create sync', () => {
           expect(result).not.toHaveProperty('proxyFailure');
           expect(adapter.deleteInstance).not.toHaveBeenCalled();
           expect(prisma.instance.delete).not.toHaveBeenCalled();
-          expect(warn).toHaveBeenCalledWith(
-            JSON.stringify({
-              event: 'instance_default_proxy_unconfirmed',
-              productId: PRODUCT.productId,
-              providerId: PROVIDER_ROW.id,
-              instanceId: 'hub-created',
-              reason: 'timeout',
-            }),
-          );
+          expect(
+            parseConsoleEvent(String(warn.mock.calls[0][0])),
+          ).toMatchObject({
+            event: 'instance_default_proxy_unconfirmed',
+            productId: PRODUCT.productId,
+            providerId: PROVIDER_ROW.id,
+            instanceId: 'hub-created',
+            reason: 'timeout',
+          });
           expect(JSON.stringify(warn.mock.calls)).not.toMatch(
             /proxy-secret|qr-secret/,
           );

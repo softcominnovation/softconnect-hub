@@ -1,4 +1,5 @@
 import type { CreateTrace } from '../../common/create-trace';
+import { writeConsoleEvent } from '../../common/console-event';
 import type { PreparedMedia } from '../../modules/media/prepared-media';
 import { rejectedBeforeCreate } from '../../common/create-outcome';
 import { Optional } from '@nestjs/common';
@@ -456,20 +457,20 @@ export class EvolutionHttpService {
     } finally {
       // HTTP requests are logged once by the interceptor; batch/internal calls here.
       if (!context) {
-        const entry = JSON.stringify({
+        const failed = statusCode >= 400;
+        writeConsoleEvent(this.logger, failed ? 'error' : 'log', {
           event: 'send_request_finished',
           route: 'batch/internal',
-          level: statusCode >= 400 ? 'ERROR' : 'INFO',
           durationMs: Math.round(execution.elapsedMs),
-          timeoutMs: execution.callTimeoutMs ?? 0,
-          ...execution.diagnostics(),
+          ...(failed && {
+            timeoutMs: execution.callTimeoutMs ?? 0,
+            ...execution.diagnostics(),
+          }),
           statusCode,
           upstreamStatusCode: execution.upstreamStatusCode,
           source:
             execution.reason ?? execution.failureSource ?? 'upstream_success',
         });
-        if (statusCode >= 400) this.logger.error(entry);
-        else this.logger.log(entry);
       }
     }
   }

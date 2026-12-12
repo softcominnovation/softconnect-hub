@@ -9,6 +9,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { CreateTrace } from '../create-trace';
+import { writeConsoleEvent } from '../console-event';
 import { Reflector } from '@nestjs/core';
 import type { FastifyReply } from 'fastify';
 import {
@@ -141,24 +142,25 @@ export class TimeoutInterceptor implements NestInterceptor {
         removeListeners();
         const effectiveStatus = execution.clientDisconnected ? 499 : statusCode;
         const failed = effectiveStatus >= 400;
-        const entry = JSON.stringify({
+        writeConsoleEvent(this.logger, failed ? 'error' : 'log', {
           event: text ? 'send_request_finished' : 'media_request_finished',
-          level: failed ? 'ERROR' : 'INFO',
           requestId: request.id,
           route: request.routeOptions?.url,
           durationMs: Math.round(execution.elapsedMs),
-          timeoutMs:
-            text || execution.providerStarted
-              ? (execution.callTimeoutMs ?? 0)
-              : execution.timeoutMs,
-          ...execution.diagnostics(),
+          ...(failed
+            ? {
+                timeoutMs:
+                  text || execution.providerStarted
+                    ? (execution.callTimeoutMs ?? 0)
+                    : execution.timeoutMs,
+                ...execution.diagnostics(),
+              }
+            : { mediaBytes: execution.mediaBytes }),
           statusCode: effectiveStatus,
           upstreamStatusCode: execution.upstreamStatusCode,
-          clientDisconnected: execution.clientDisconnected,
+          clientDisconnected: execution.clientDisconnected || undefined,
           source: execution.reason ?? source,
         });
-        if (failed) this.logger.error(entry);
-        else this.logger.log(entry);
       };
       const fail = (error: unknown) => {
         if (settled) return;
@@ -376,7 +378,15 @@ export class TimeoutInterceptor implements NestInterceptor {
             },
             status >= 500 ? 'error' : status >= 400 ? 'warn' : 'log',
           );
-        } else this.logger.log(JSON.stringify({ event, ...summary }));
+        } else {
+          const { requestId, route, durationMs, statusCode, source } = summary;
+          writeConsoleEvent(this.logger, 'log', {
+            event,
+            ...(statusCode && statusCode < 400
+              ? { requestId, route, durationMs, statusCode, source }
+              : summary),
+          });
+        }
       };
     });
   }

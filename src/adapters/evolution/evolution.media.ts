@@ -1,5 +1,6 @@
 import { HttpException, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { writeConsoleEvent } from '../../common/console-event';
 import {
   MEDIA_TIMEOUT_DEFAULTS,
   MediaRequestContext,
@@ -76,9 +77,8 @@ export class EvolutionMediaService {
       // HTTP executions are logged by the interceptor; batch has no HTTP observer.
       if (!ctx.mediaExecution) {
         const failed = statusCode >= 400;
-        const entry = JSON.stringify({
+        writeConsoleEvent(this.logger, failed ? 'error' : 'log', {
           event: 'media_request_finished',
-          level: failed ? 'ERROR' : 'INFO',
           route: 'batch',
           type:
             field === 'sticker'
@@ -90,17 +90,19 @@ export class EvolutionMediaService {
                 ? payload.mediatype
                 : 'media',
           durationMs: Math.round(execution.elapsedMs),
-          timeoutMs: execution.providerStarted
-            ? execution.callTimeoutMs
-            : execution.timeoutMs,
-          ...execution.diagnostics(),
+          ...(failed
+            ? {
+                timeoutMs: execution.providerStarted
+                  ? execution.callTimeoutMs
+                  : execution.timeoutMs,
+                ...execution.diagnostics(),
+              }
+            : { mediaBytes: execution.mediaBytes }),
           upstreamStatusCode: execution.upstreamStatusCode,
           statusCode,
           source:
             execution.reason ?? execution.failureSource ?? 'upstream_success',
         });
-        if (failed) this.logger.error(entry);
-        else this.logger.log(entry);
       }
     }
   }

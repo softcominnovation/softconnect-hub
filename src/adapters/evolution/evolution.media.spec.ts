@@ -1,5 +1,6 @@
 import { BadGatewayException, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { parseConsoleEvent } from '../../../test/support/console-event';
 import { MediaPreparationService } from '../../modules/media/media-preparation.service';
 import { EvolutionHttpService } from './evolution.http';
 import { EvolutionMediaService } from './evolution.media';
@@ -47,7 +48,7 @@ describe('Evolution media batch diagnostic severity', () => {
       const other = status === 201 ? error : info;
       expect(chosen).toHaveBeenCalledTimes(1);
       const entry = String(chosen.mock.calls[0][0]);
-      expect(JSON.parse(entry)).toMatchObject({
+      expect(parseConsoleEvent(entry)).toMatchObject({
         event: 'media_request_finished',
         route: 'batch',
         statusCode: status,

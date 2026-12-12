@@ -2,6 +2,7 @@ import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
+import { parseConsoleEvent } from '../../../test/support/console-event';
 import { EvolutionMediaService } from '../../adapters/evolution/evolution.media';
 import { MediaPreparationService } from '../media/media-preparation.service';
 import { MediaTempStore } from '../media/media-temp-store';
@@ -320,7 +321,7 @@ describe('Media timeouts — HTTP contract', () => {
         entry.includes('media_request_finished'),
       );
       expect(line).toBeDefined();
-      expect(JSON.parse(line!)).toMatchObject({
+      expect(parseConsoleEvent(line!)).toMatchObject({
         event: 'media_request_finished',
         level: 'ERROR',
         sourceHost: 'source.fixture',
@@ -409,7 +410,7 @@ describe('Media timeouts — HTTP contract', () => {
         },
       ]);
       expect(log).toHaveBeenCalledWith(
-        expect.stringContaining('"level":"INFO"'),
+        expect.stringContaining('level=INFO event=media_request_finished'),
       );
       expect(errorLog.mock.calls.flat().join(' ')).not.toContain(
         'media_request_finished',
@@ -426,7 +427,7 @@ describe('Media timeouts — HTTP contract', () => {
       }).result,
     ).toEqual({ status: 422, body: { error: 'fixture-provider-error' } });
     expect(errorLog).toHaveBeenCalledWith(
-      expect.stringContaining('"source":"upstream_http"'),
+      expect.stringContaining('source=upstream_http'),
     );
   });
 
@@ -456,9 +457,17 @@ describe('Media timeouts — HTTP contract', () => {
       await post('sendText', { text: 'fixture', fixtureDelayMs: 300 }).result,
     ).toEqual({ status: 201, body: response });
     expect(received).toHaveLength(1);
-    expect(log).toHaveBeenCalledWith(
-      expect.stringContaining('send_request_finished'),
-    );
+    const entries = log.mock.calls
+      .map((call: unknown[]) => String(call[0]))
+      .filter((line) => line.includes('send_request_finished'));
+    expect(entries).toHaveLength(1);
+    expect(entries[0].length).toBeLessThan(250);
+    expect(parseConsoleEvent(entries[0])).toMatchObject({
+      event: 'send_request_finished',
+      level: 'INFO',
+      statusCode: 201,
+      upstreamStatusCode: 201,
+    });
     expect(
       Reflect.getMetadata(
         MEDIA_TIMEOUT_PROFILE,
@@ -539,9 +548,9 @@ describe('Media timeouts — HTTP contract', () => {
       ).toEqual([]);
       const entries = errorLog.mock.calls
         .map((call: unknown[]) => String(call[0]))
-        .filter((line) => line.includes('"source":"safety_timeout"'));
+        .filter((line) => line.includes('source=safety_timeout'));
       expect(entries).toHaveLength(1);
-      expect(entries[0]).toContain('"clientDisconnected":true');
+      expect(entries[0]).toContain('clientDisconnected=true');
       expect(
         await post(route, { text: 'fixture', media: 'YQ==' }).result,
       ).toMatchObject({ status: 201 });
@@ -577,7 +586,7 @@ describe('Media timeouts — HTTP contract', () => {
       });
       expect(received).toHaveLength(1);
       expect(errorLog).toHaveBeenCalledWith(
-        expect.stringContaining('"source":"safety_timeout"'),
+        expect.stringContaining('source=safety_timeout'),
       );
       expect(
         (await readdir(root, { recursive: true })).filter((x) =>
@@ -626,7 +635,7 @@ describe('Media timeouts — HTTP contract', () => {
     });
     expect(received).toHaveLength(1);
     expect(errorLog).toHaveBeenCalledWith(
-      expect.stringContaining('"source":"transport_error"'),
+      expect.stringContaining('source=transport_error'),
     );
   });
 
@@ -701,7 +710,7 @@ describe('Media timeouts — HTTP contract', () => {
       .map((call: unknown[]) => String(call[0]))
       .filter((line) => line.includes('send_request_finished'));
     expect(entries).toHaveLength(1);
-    expect(JSON.parse(entries[0])).toMatchObject({
+    expect(parseConsoleEvent(entries[0])).toMatchObject({
       statusCode: 499,
       upstreamStatusCode: 201,
     });
@@ -721,9 +730,7 @@ describe('Media timeouts — HTTP contract', () => {
     await ended;
     await new Promise((resolve) => setTimeout(resolve, 250));
     expect(errorLog).toHaveBeenCalledWith(
-      expect.stringMatching(
-        /"upstreamStatusCode":201,"clientDisconnected":true/,
-      ),
+      expect.stringMatching(/upstreamStatusCode=201 clientDisconnected=true/),
     );
     expect(received).toHaveLength(1);
   });
@@ -804,7 +811,7 @@ describe('Media timeouts — HTTP contract', () => {
         'signature=secret-fixture',
       );
       expect(log).toHaveBeenCalledWith(
-        expect.stringContaining('"mediaBytes":50000000'),
+        expect.stringContaining('mediaBytes=50000000'),
       );
     },
     30000,
@@ -875,7 +882,7 @@ describe('Media timeouts — HTTP contract', () => {
     ).toMatchObject({ status: 408 });
     expect(received).toHaveLength(0);
     expect(errorLog).toHaveBeenCalledWith(
-      expect.stringContaining('"source":"download_timeout"'),
+      expect.stringContaining('source=download_timeout'),
     );
     expect(
       (await readdir(root, { recursive: true })).filter((x) =>

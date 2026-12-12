@@ -235,10 +235,7 @@ export class EvolutionProvisioningService {
     });
     if (!product) throw new NotFoundException('Produto não encontrado');
     if (!product.isActive) throw new BadRequestException('Produto inativo');
-    execution.trace?.emit('instance_admission_started', {
-      productName: product.name,
-      allocationMode: product.allocationMode,
-    });
+    execution.trace?.product(product.name);
     const pending = await this.prisma.instanceProvisioning.findFirst({
       where: {
         productId,

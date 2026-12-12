@@ -1,4 +1,5 @@
 import { readEvidence } from '../../common/create-outcome';
+import { parseConsoleEvent } from '../../../test/support/console-event';
 import { EvolutionMediaService } from '../../adapters/evolution/evolution.media';
 import { EvolutionProvisioningService } from '../provisioning/evolution-provisioning.service';
 import { EvolutionRecoveryService } from '../provisioning/evolution-recovery.service';
@@ -27,6 +28,7 @@ import { RateLimitGuard } from '../../auth/rate-limit.guard';
 import { CacheService } from '../../cache/cache.service';
 import { HttpExceptionFilter } from '../../common/filters/http-exception.filter';
 import { TimeoutInterceptor } from '../../common/interceptors/timeout.interceptor';
+import { QrRequestContext } from '../../common/qr-request-context';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AdapterResolverService } from '../../providers/adapter-resolver.service';
 import { InstanceResolverService } from '../../resolver/instance.resolver';
@@ -960,9 +962,34 @@ describe('QR timeout — local HTTP integration', () => {
       loggers.flatMap((logger) =>
         (logger.mock.calls as unknown[][])
           .map(([entry]) => String(entry))
-          .filter((line) => line.includes('"scope":"instance_create"'))
-          .map((line) => JSON.parse(line) as Record<string, unknown>),
+          .filter((line) => line.includes('scope=instance_create'))
+          .map(parseConsoleEvent),
       );
+    it('writes a single plain-text summary for a normal create and QR delivery', async () => {
+      await setup();
+      terminalLog.mockClear();
+      warningLog.mockClear();
+      delays[create] = 0;
+      expect((await send()).statusCode).toBe(201);
+      await until(async () => (await delivery()).state === 'delivered');
+      const lines = (terminalLog.mock.calls as unknown[][]).map(([entry]) =>
+        String(entry),
+      );
+      expect(lines).toHaveLength(1);
+      expect(lines[0].length).toBeLessThan(300);
+      expect(parseConsoleEvent(lines[0])).toMatchObject({
+        scope: 'instance_create',
+        event: 'qr_request_finished',
+        provisioningId: 'intent-fixture',
+        statusCode: 201,
+        durationMs: expect.any(Number) as unknown,
+      });
+      expect(lines[0]).not.toMatch(
+        /fixture-token|current-qr|old-qr|fixture-key|timeoutMs|lastOperation/i,
+      );
+      expect(warningLog).not.toHaveBeenCalled();
+      singleCreate();
+    });
     it('traces abandonment and delivery on a different connection without exposing QR, token or name', async () => {
       await setup();
       await interrupt();
@@ -1798,6 +1825,7 @@ describe('QR timeout — local HTTP integration', () => {
   ])(
     'finishes lookup and both defaults beyond the legacy limit: %s',
     async (url) => {
+      const finish = jest.spyOn(QrRequestContext.prototype, 'finish');
       values.QR_REQUEST_TIMEOUT_MS = 3000;
       values.QR_PROVIDER_TIMEOUT_MS = 1000;
       responseBody = {
@@ -1876,7 +1904,7 @@ describe('QR timeout — local HTTP integration', () => {
         password: 'fixture-proxy-secret',
       });
       expect(warningLog).not.toHaveBeenCalled();
-      const log = JSON.parse(
+      const log = parseConsoleEvent(
         String(
           [
             ...(terminalLog.mock.calls as unknown[][]),
@@ -1885,17 +1913,19 @@ describe('QR timeout — local HTTP integration', () => {
             String(entry).includes('qr_request_finished'),
           )?.[0],
         ),
-      ) as Record<string, unknown>;
-      expect(log).toMatchObject({
+      );
+      expect(log.statusCode).toBe(201);
+      const execution = finish.mock.contexts[0] as QrRequestContext;
+      expect(execution).toMatchObject({
         timeoutMs: 3000,
         providerTimeoutMs: 1000,
         lastOperation: 'proxy',
         calls: 5,
-        statusCode: 201,
+        outcome: { statusCode: 201 },
       });
       // The monotonic remaining budget can lose a millisecond before dispatch.
-      expect(log.callTimeoutMs).toBeGreaterThanOrEqual(990);
-      expect(log.callTimeoutMs).toBeLessThanOrEqual(1000);
+      expect(execution.callTimeoutMs).toBeGreaterThanOrEqual(990);
+      expect(execution.callTimeoutMs).toBeLessThanOrEqual(1000);
       expect(JSON.stringify(terminalLog.mock.calls)).not.toMatch(
         /fixture-key|fixture-proxy-secret|fixture-qr-must-not-be-logged|fixture\.invalid/,
       );
@@ -1905,6 +1935,7 @@ describe('QR timeout — local HTTP integration', () => {
   it.each(['lookup', 'proxy'] as const)(
     'bounds a stalled %s without retry or deletion',
     async (operation) => {
+      const finish = jest.spyOn(QrRequestContext.prototype, 'finish');
       responseBody = {
         instance: { instanceName: 'fixture', instanceId: 'remote-created' },
       };
@@ -1957,7 +1988,7 @@ describe('QR timeout — local HTTP integration', () => {
               '/proxy/set/fixture',
             ],
       );
-      const log = JSON.parse(
+      const log = parseConsoleEvent(
         String(
           [
             ...(terminalLog.mock.calls as unknown[][]),
@@ -1966,12 +1997,20 @@ describe('QR timeout — local HTTP integration', () => {
             String(entry).includes('qr_request_finished'),
           )?.[0],
         ),
-      ) as Record<string, unknown>;
-      expect(log).toMatchObject({
+      );
+      expect(log.statusCode).toBe(operation === 'lookup' ? 408 : 201);
+      expect(finish.mock.contexts[0]).toMatchObject({
         lastOperation: operation,
-        source: operation === 'lookup' ? 'provider_timeout' : 'success',
-        statusCode: operation === 'lookup' ? 408 : 201,
+        outcome: {
+          source: operation === 'lookup' ? 'provider_timeout' : 'success',
+          statusCode: operation === 'lookup' ? 408 : 201,
+        },
       });
+      if (operation === 'lookup')
+        expect(log).toMatchObject({
+          lastOperation: operation,
+          source: 'provider_timeout',
+        });
     },
   );
 
@@ -2076,7 +2115,7 @@ describe('QR timeout — local HTTP integration', () => {
     expect(prisma.instance.deleteMany).not.toHaveBeenCalled();
     expect(warningLog).not.toHaveBeenCalled();
     expect(terminalLog).toHaveBeenCalledWith(
-      expect.stringContaining('"statusCode":201,"source":"success"'),
+      expect.stringContaining('statusCode=201 source=success'),
     );
   }, 15000);
 
@@ -2181,7 +2220,7 @@ describe('QR timeout — local HTTP integration', () => {
           entry.includes('instance_default_proxy_unconfirmed'),
       )?.[0] as string | undefined;
       expect(diagnostic).toBeDefined();
-      expect(JSON.parse(diagnostic!)).toMatchObject({
+      expect(parseConsoleEvent(diagnostic!)).toMatchObject({
         reason: 'confirmation_invalid',
         operation: 'set',
         reads: 0,

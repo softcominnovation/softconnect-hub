@@ -1,6 +1,7 @@
 import { Logger } from '@nestjs/common';
 import { createHmac, randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
+import { writeConsoleEvent } from './console-event';
 
 type Level = 'log' | 'warn' | 'error';
 type Identity = {
@@ -65,6 +66,27 @@ type Fields = Partial<
 >;
 const logger = new Logger('InstanceCreate');
 const replica = hostname().slice(0, 80);
+const outcomes = new Set([
+  'qr_request_finished',
+  'instance_request_finished',
+  'qr_create_joined',
+  'qr_create_replay_delivered',
+  'qr_abandon_repair_finished',
+  'instance_cleanup_finished',
+  'instance_provisioning_state',
+  'instance_reconciled',
+  'instance_delete_confirmed',
+  'provisioning_inspected',
+  'provisioning_resolution',
+]);
+
+const summaryFields = [
+  'statusCode',
+  'durationMs',
+  'productName',
+  'providerLabel',
+  'provisioningId',
+] as const;
 
 function safeValue(field: (typeof fields)[number], value: unknown) {
   if (typeof value === 'number')
@@ -119,6 +141,10 @@ export class CreateTrace {
     this.ids.providerLabel = label;
   }
 
+  product(name: string) {
+    this.ids.productName = name;
+  }
+
   bind(row: Identity) {
     this.ids.provisioningId = row.id;
     this.ids.productId = row.productId;
@@ -145,30 +171,48 @@ export class CreateTrace {
 
   emit(event: string, data: Fields = {}, level: Level = 'log') {
     try {
-      if (this.quiet && level === 'log') return;
-      const values: Fields = { ...this.ids, ...data };
-      if (this.createdAt instanceof Date)
-        values.ageMs = Math.max(0, Date.now() - this.createdAt.getTime());
+      if (level === 'log') {
+        if (this.quiet) return;
+        const late =
+          (event === 'instance_committed' &&
+            (data.clientDisconnected || data.reason === 'deadline')) ||
+          (event === 'provider_call_finished' && data.clientDisconnected);
+        if (!late && !outcomes.has(event)) return;
+      }
+      const summary =
+        level === 'log' &&
+        (event === 'qr_request_finished' ||
+          event === 'instance_request_finished');
       const clean: Fields = {};
-      for (const field of fields) {
-        const value = safeValue(field, values[field] ?? this.ids[field]);
+      for (const field of summary ? summaryFields : fields) {
+        const value = safeValue(field, data[field] ?? this.ids[field]);
         if (value !== undefined) clean[field] = value;
       }
-      logger[level](
-        JSON.stringify({
-          scope: 'instance_create',
-          event,
-          timestamp: new Date().toISOString(),
-          level: level === 'log' ? 'INFO' : level.toUpperCase(),
-          service: 'softconnect',
-          replica,
-          version: safeValue('code', process.env.npm_package_version),
+      if (summary) {
+        if (!clean.productName)
+          clean.productId = safeValue(
+            'productId',
+            data.productId ?? this.ids.productId,
+          );
+        if (!clean.providerLabel)
+          clean.providerId = safeValue(
+            'providerId',
+            data.providerId ?? this.ids.providerId,
+          );
+      } else if (this.createdAt instanceof Date) {
+        clean.ageMs = Math.max(0, Date.now() - this.createdAt.getTime());
+      }
+      writeConsoleEvent(logger, level, {
+        scope: 'instance_create',
+        event,
+        ...clean,
+        traceId: this.traceId,
+        ...(!summary && {
           origin: this.origin,
-          traceId: this.traceId,
+          replica,
           elapsedMs: Math.round(performance.now() - this.started),
-          ...clean,
         }),
-      );
+      });
     } catch {
       // Observability must never change the request, transaction or recovery.
     }

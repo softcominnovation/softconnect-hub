@@ -133,7 +133,7 @@ describe('TimeoutInterceptor — media lifecycle', () => {
       await jest.advanceTimersByTimeAsync(110000);
       expect(errorLog).toHaveBeenCalledTimes(1);
       expect(errorLog).toHaveBeenCalledWith(
-        expect.stringContaining('"clientDisconnected":true'),
+        expect.stringContaining('clientDisconnected=true'),
       );
       expect(jest.getTimerCount()).toBe(0);
     },
