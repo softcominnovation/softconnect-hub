@@ -20,6 +20,7 @@ import {
 } from './evolution-locks';
 import { normalizeInventory, remoteToken } from './evolution-occupancy';
 import { decodePayload } from './provisioning-payload';
+import { withoutRelayToken } from '../webhook/relay-configuration';
 
 @Injectable()
 export class EvolutionRecoveryService
@@ -94,6 +95,13 @@ export class EvolutionRecoveryService
     if (this.running || this.stopped) return;
     this.running = true;
     try {
+      try {
+        await this.prisma.qrCreateDelivery.deleteMany({
+          where: { expiresAt: { lte: new Date() } },
+        });
+      } catch {
+        this.logger.error('event=qr_delivery_purge_failed');
+      }
       const due = {
         OR: [{ leaseExpiresAt: null }, { leaseExpiresAt: { lte: new Date() } }],
       };
@@ -231,7 +239,7 @@ export class EvolutionRecoveryService
           );
         return;
       }
-      await this.provisioning.recordCreated(ticket, {
+      const instance = await this.provisioning.recordCreated(ticket, {
         instanceName: ticket.instanceName,
         instanceId: session.providerInstanceId,
         status: session.status ?? 'disconnected',
@@ -240,10 +248,16 @@ export class EvolutionRecoveryService
         if (!adapter.applyInstanceDefaults) return;
         execution.assertActive();
         await this.provisioning.assertOwned(ticket);
+        let webhook: unknown;
         try {
-          await adapter.applyInstanceDefaults(ctx, ticket.instanceName, {
-            webhook: payload.webhook,
-          });
+          const applied = await adapter.applyInstanceDefaults(
+            ctx,
+            ticket.instanceName,
+            {
+              webhook: payload.webhook,
+            },
+          );
+          webhook = withoutRelayToken(applied.webhook);
         } catch (error) {
           if (
             !execution.signal.aborted &&
@@ -253,9 +267,14 @@ export class EvolutionRecoveryService
             await this.provisioning.markCleanup(ticket);
           throw error;
         }
-        await this.provisioning.markWebhookApplied(ticket);
+        await this.provisioning.markWebhookApplied(ticket, webhook);
       }
-      await this.provisioning.finish(ticket);
+      await this.provisioning.finish(ticket, {
+        hubId: instance.id,
+        instanceName: ticket.instanceName,
+        instanceId: session.providerInstanceId,
+        status: session.status ?? 'disconnected',
+      });
     } catch {
       if (ticket) {
         try {

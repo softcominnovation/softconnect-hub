@@ -1,7 +1,11 @@
 import { EvolutionMediaService } from '../../adapters/evolution/evolution.media';
 import { EvolutionProvisioningService } from '../provisioning/evolution-provisioning.service';
+import { EvolutionRecoveryService } from '../provisioning/evolution-recovery.service';
 import { EvolutionInventoryService } from '../provisioning/evolution-inventory.service';
-import { provisionPersistence } from '../../../test/support/provisioning-prisma.fixture';
+import {
+  enableDeliveryFixture,
+  provisionPersistence,
+} from '../../../test/support/provisioning-prisma.fixture';
 import { ExecutionContext, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { APP_FILTER, APP_INTERCEPTOR } from '@nestjs/core';
@@ -68,6 +72,10 @@ describe('QR timeout — local HTTP integration', () => {
   let values: Record<string, unknown>;
   let delays: Record<string, number>;
   let stalledPaths: Set<string>;
+  let peer: NestFastifyApplication | undefined;
+  let observePath: string | undefined;
+  let session: { id: string; instanceName: string; status: string } | undefined;
+  let latestQr: Record<string, unknown>;
   let legacyTimeoutMs = 100;
   let prisma: {
     $transaction: jest.Mock;
@@ -214,6 +222,7 @@ describe('QR timeout — local HTTP integration', () => {
     upstream = createServer((req, res) => {
       const path = req.url ?? '';
       calls.push(path);
+      if (path === observePath) onStarted();
       let body = '';
       req.on('data', (chunk: Buffer) => {
         body += chunk.toString();
@@ -230,6 +239,18 @@ describe('QR timeout — local HTTP integration', () => {
       const respond = () => {
         res.statusCode = responseStatuses[path] ?? responseStatus;
         res.setHeader('Content-Type', 'application/json');
+        if (observePath && path.startsWith('/instance/fetchInstances')) {
+          res.end(
+            JSON.stringify(
+              session && calls.includes('/instance/create') ? [session] : [],
+            ),
+          );
+          return;
+        }
+        if (observePath && path.startsWith('/instance/connect/')) {
+          res.end(JSON.stringify(latestQr));
+          return;
+        }
         res.end(
           JSON.stringify(
             path === '/instance/fetchInstances'
@@ -256,6 +277,10 @@ describe('QR timeout — local HTTP integration', () => {
   });
 
   beforeEach(async () => {
+    peer = undefined;
+    observePath = undefined;
+    session = undefined;
+    latestQr = { base64: 'current-qr', code: 'current-code' };
     responseBody = { base64: 'fixture-qr-must-not-be-logged' };
     proxySetBody = { enabled: true };
     proxyFindBody = null;
@@ -307,6 +332,12 @@ describe('QR timeout — local HTTP integration', () => {
       productDefaultWebhook: { findUnique: jest.fn().mockResolvedValue(null) },
       productDefaultProxy: { findUnique: jest.fn().mockResolvedValue(null) },
     };
+    app = await application();
+    hubUrl = await app.getUrl();
+    terminalLog.mockClear();
+  });
+
+  async function application(shared?: PrismaService) {
     const module = await Test.createTestingModule({
       controllers: [InstanceController, AdminInstancesController],
       providers: [
@@ -326,20 +357,23 @@ describe('QR timeout — local HTTP integration', () => {
         },
         {
           provide: PrismaService,
-          useValue: provisionPersistence({
-            vpsProvider: {
-              findUnique: jest.fn().mockResolvedValue({
-                id: product.vpsProviderId,
-                providerUrl,
-                providerApiKey: 'fixture-encrypted',
-                adapterType: 'evolution',
-                isActive: true,
-                maxInstances: null,
-                acceptingNewInstances: true,
-              }),
-            },
-            ...prisma,
-          }),
+          useValue:
+            shared ??
+            provisionPersistence({
+              vpsProvider: {
+                findUnique: jest.fn().mockResolvedValue({
+                  id: product.vpsProviderId,
+                  configurationRevision: 1,
+                  providerUrl,
+                  providerApiKey: 'fixture-encrypted',
+                  adapterType: 'evolution',
+                  isActive: true,
+                  maxInstances: null,
+                  acceptingNewInstances: true,
+                }),
+              },
+              ...prisma,
+            }),
         },
         { provide: CacheService, useValue: { del: jest.fn() } },
         { provide: MessageService, useValue: {} },
@@ -383,24 +417,443 @@ describe('QR timeout — local HTTP integration', () => {
       .overrideGuard(JwtGuard)
       .useValue({ canActivate: () => true })
       .compile();
-    app = module.createNestApplication<NestFastifyApplication>(
+    const server = module.createNestApplication<NestFastifyApplication>(
       new FastifyAdapter(),
       { logger: false },
     );
-    app.setGlobalPrefix('api/v1');
-    await app.listen(0, '127.0.0.1');
-    hubUrl = await app.getUrl();
-    terminalLog.mockClear();
-  });
+    server.setGlobalPrefix('api/v1');
+    await server.listen(0, '127.0.0.1');
+    return server;
+  }
 
   afterEach(async () => {
     upstream.closeAllConnections();
+    await peer?.close();
     await app.close();
     jest.restoreAllMocks();
   });
   afterAll(async () => {
     await new Promise<void>((resolve, reject) =>
       upstream.close((error) => (error ? reject(error) : resolve())),
+    );
+  });
+
+  describe('retomada de create QR no Data Plane', () => {
+    const create = '/instance/create';
+    const url = '/api/v1/instance/create';
+    const name = 'fixture';
+    const payload = {
+      instanceName: name,
+      qrcode: true,
+      token: 'fixture-token',
+      integration: 'WHATSAPP-BAILEYS',
+      extension: { b: 2, a: 1 },
+    };
+    const retry = {
+      extension: { a: 1, b: 2 },
+      integration: payload.integration,
+      qrcode: true,
+      token: payload.token,
+      instanceName: name,
+    };
+    let db: PrismaService;
+    let second: NestFastifyApplication;
+    async function setup(path = create) {
+      db = app.get(PrismaService);
+      enableDeliveryFixture(db);
+      observePath = path;
+      values.QR_CREATE_RESUME_PRODUCT_IDS = product.productId;
+      values.QR_CREATE_RESUME_WINDOW_MS = 30000;
+      values.QR_REQUEST_TIMEOUT_MS = 6000;
+      values.QR_PROVIDER_TIMEOUT_MS = 4800;
+      responseBody = {
+        instance: {
+          instanceName: name,
+          instanceId: 'remote-created',
+          status: 'connecting',
+        },
+        qrcode: { base64: 'old-qr' },
+      };
+      session = {
+        id: 'remote-created',
+        instanceName: name,
+        status: 'connecting',
+      };
+      delays[path] = 240;
+      second = peer = await application(db);
+    }
+    const send = (value: Record<string, unknown> = retry) =>
+      second.inject({ method: 'POST', url, payload: value });
+    const ticket = () =>
+      db.instanceProvisioning.findUniqueOrThrow({
+        where: { id: 'intent-fixture' },
+      });
+    const delivery = () =>
+      db.qrCreateDelivery.findUniqueOrThrow({
+        where: { provisioningId: 'intent-fixture' },
+      });
+    async function until(check: () => Promise<boolean>) {
+      for (let i = 0; i < 150; i++) {
+        if (await check()) return;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      throw new Error('Timeout waiting for HTTP test state');
+    }
+    async function interrupt(path = url) {
+      const caller = httpRequest(hubUrl + path, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+      });
+      caller.on('error', () => undefined);
+      caller.end(JSON.stringify(payload));
+      await started;
+      caller.destroy();
+      await until(() =>
+        Promise.resolve(
+          audit.mock.calls.some(
+            ([entry]) => (entry as { statusCode: number }).statusCode === 499,
+          ),
+        ),
+      );
+    }
+    function singleCreate() {
+      expect(calls.filter((x) => x === create)).toHaveLength(1);
+      expect(
+        calls.filter((x) => x.startsWith('/instance/delete/')),
+      ).toHaveLength(0);
+      expect(db.instance.create).toHaveBeenCalledTimes(1);
+      expect(db.instanceProvisioning.create).toHaveBeenCalledTimes(1);
+    }
+    it('preserves a 10s disconnect, accepts a retry at 12s and returns the 14s result over HTTP', async () => {
+      await setup();
+      delays[create] = 14000;
+      values.QR_REQUEST_TIMEOUT_MS = 60000;
+      values.QR_PROVIDER_TIMEOUT_MS = 50000;
+      const start = Date.now();
+      const at = (ms: number) =>
+        new Promise<void>((resolve) =>
+          setTimeout(resolve, Math.max(0, start + ms - Date.now())),
+        );
+      const first = httpRequest(hubUrl + url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+      });
+      first.on('error', () => undefined);
+      first.end(JSON.stringify(payload));
+      await started;
+      await at(10000);
+      first.destroy();
+      await at(12000);
+      expect((await ticket()).state).toBe('creating');
+      expect((await delivery()).state).toBe('abandoned');
+      const peerUrl = await second.getUrl();
+      const list = await fetch(
+        peerUrl + '/api/v1/instance/list?instance_name=fixture',
+      );
+      expect(await list.json()).toEqual([]);
+      const result = await fetch(peerUrl + url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(retry),
+        signal: AbortSignal.timeout(10000),
+      });
+      expect(result.status).toBe(201);
+      expect(await result.json()).toMatchObject({
+        instanceId: 'remote-created',
+        hubId: 'hub-created',
+        qrcode: latestQr,
+      });
+      expect(Date.now() - start).toBeGreaterThanOrEqual(14000);
+      expect(audit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          statusCode: 499,
+          errorMsg: 'client_disconnected',
+        }),
+      );
+      expect(audit).not.toHaveBeenCalledWith(
+        expect.objectContaining({ statusCode: 409 }),
+      );
+      expect((await ticket()).state).toBe('committed');
+      await until(async () => (await delivery()).state === 'delivered');
+      singleCreate();
+    }, 26000);
+    it('waits for the abandonment record when a retry races with the disconnect', async () => {
+      await setup();
+      const update = db.qrCreateDelivery.updateMany;
+      (update as jest.Mock).mockImplementationOnce(async (args: unknown) => {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        return update(args as Parameters<typeof update>[0]);
+      });
+      await interrupt();
+      expect((await send()).statusCode).toBe(201);
+      singleCreate();
+    });
+    it('keeps a confirmed instance when the caller never retries and resumption is disabled', async () => {
+      await setup();
+      await interrupt();
+      await until(async () => (await ticket()).state === 'committed');
+      expect((await delivery()).state).toBe('abandoned');
+      expect(calls).not.toContain('/instance/connect/fixture');
+      values.QR_CREATE_RESUME_PRODUCT_IDS = '';
+      expect((await send()).statusCode).toBe(409);
+      expect((await ticket()).state).toBe('committed');
+      singleCreate();
+    });
+    it('reconciles a lost executor after saving a remote ID, even with a client token', async () => {
+      await setup();
+      values.EVOLUTION_RECOVERY_TIMEOUT_MS = 4000;
+      values.EVOLUTION_RECOVERY_INTERVAL_MS = 15000;
+      (db.instance.create as jest.Mock).mockRejectedValueOnce(
+        new Error('Interrupted local write'),
+      );
+      await interrupt();
+      await until(async () => (await ticket()).state === 'uncertain');
+      const recovery = new EvolutionRecoveryService(
+        db,
+        second.get(EvolutionProvisioningService),
+        second.get(EvolutionInventoryService),
+        second.get(AdapterResolverService),
+        second.get(ConfigService),
+      );
+      await recovery.recover('intent-fixture');
+      expect((await ticket()).state).toBe('uncertain');
+      await db.instanceProvisioning.update({
+        where: { id: 'intent-fixture' },
+        data: { leaseExpiresAt: new Date(0) },
+      });
+      await recovery.recover('intent-fixture');
+      expect((await ticket()).state).toBe('committed');
+      const result = await send();
+      expect(result.statusCode).toBe(201);
+      expect(result.json()).toMatchObject({
+        instanceId: 'remote-created',
+        qrcode: latestQr,
+      });
+      expect(calls.filter((x) => x === create)).toHaveLength(1);
+      expect(db.instanceProvisioning.create).toHaveBeenCalledTimes(1);
+    });
+    it('does not continue a request that disconnected while looking up the inventory', async () => {
+      await setup('/instance/fetchInstances');
+      await interrupt();
+      expect(calls).not.toContain(create);
+      expect(db.instanceProvisioning.create).not.toHaveBeenCalled();
+      expect((await send()).statusCode).toBe(201);
+      singleCreate();
+    });
+    it('joins across two Hub apps, including list by name, concurrent clicks and QR rotation', async () => {
+      await setup();
+      await interrupt();
+      const list = await second.inject({
+        method: 'GET',
+        url: '/api/v1/instance/list?instance_name=fixture',
+      });
+      expect(list.json()).toEqual([]);
+      const results = await Promise.all([send(), send()]);
+      for (const result of results) {
+        expect(result.statusCode).toBe(201);
+        expect(result.json()).toEqual({
+          hubId: 'hub-created',
+          instanceId: 'remote-created',
+          instanceName: name,
+          status: 'connecting',
+          qrcode: latestQr,
+        });
+      }
+      singleCreate();
+      expect(
+        calls.filter((x) => x === '/instance/connect/fixture'),
+      ).toHaveLength(1);
+      expect((await ticket()).state).toBe('committed');
+      expect((await send()).statusCode).toBe(409);
+      expect(JSON.stringify(await delivery())).not.toContain('current-qr');
+      expect(JSON.stringify(terminalLog.mock.calls)).not.toContain(
+        'current-qr',
+      );
+    });
+    it('replays after lost delivery during proxy setup without applying defaults twice', async () => {
+      await setup('/proxy/set/fixture');
+      const stored = {
+        enabled: true,
+        host: 'fixture.invalid',
+        port: '8080',
+        protocol: 'http',
+      };
+      prisma.productDefaultProxy.findUnique.mockResolvedValue(stored);
+      proxyFindBody = { instanceName: name, proxy: stored };
+      await interrupt();
+      await until(async () => (await ticket()).state === 'committed');
+      const list = await second.inject({
+        method: 'GET',
+        url: '/api/v1/instance/list?instance_name=fixture',
+      });
+      expect(list.json()).toHaveLength(1);
+      const result = await send();
+      expect(result.statusCode).toBe(201);
+      expect(result.json()).toMatchObject({ proxy: stored, qrcode: latestQr });
+      expect(calls.filter((x) => x === '/proxy/set/fixture')).toHaveLength(1);
+      singleCreate();
+    });
+    it('keeps ordinary concurrent and delivered duplicates as conflicts', async () => {
+      await setup();
+      const original = app
+        .inject({ method: 'POST', url, payload })
+        .then((r) => r.statusCode);
+      await started;
+      expect((await send()).statusCode).toBe(409);
+      expect(await original).toBe(201);
+      expect((await send()).statusCode).toBe(409);
+      expect((await delivery()).state).toBe('delivered');
+      expect((await delivery()).encryptedResult).toBeNull();
+      singleCreate();
+    });
+    it('does not share between different requests or extend the delivery window', async () => {
+      await setup();
+      await interrupt();
+      await until(async () => (await ticket()).state === 'committed');
+      for (const other of [
+        { token: 'different' },
+        { integration: 'OTHER' },
+        { extension: { a: 1, b: 3 } },
+        { qrcode: false },
+      ]) {
+        expect((await send({ ...payload, ...other })).statusCode).toBe(409);
+      }
+      await db.qrCreateDelivery.updateMany({
+        where: { provisioningId: 'intent-fixture' },
+        data: { expiresAt: new Date(0) },
+      });
+      expect((await send()).statusCode).toBe(409);
+      expect(calls).not.toContain('/instance/connect/fixture');
+      singleCreate();
+    });
+    it.each(['replaced', 'connected', 'absent', 'ambiguous'])(
+      'refuses a %s session or delivery',
+      async (mode) => {
+        await setup();
+        await interrupt();
+        await until(async () => (await ticket()).state === 'committed');
+        if (mode === 'replaced') session!.id = 'replacement';
+        if (mode === 'connected') session!.status = 'open';
+        if (mode === 'absent') session = undefined;
+        if (mode === 'ambiguous')
+          await db.qrCreateDelivery.updateMany({
+            where: { provisioningId: 'intent-fixture' },
+            data: { state: 'ambiguous' },
+          });
+        expect([404, 409]).toContain((await send()).statusCode);
+        expect(calls).not.toContain('/instance/connect/fixture');
+        singleCreate();
+      },
+    );
+    it('retains the admission after a second abandonment, without restarting the create', async () => {
+      await setup();
+      await interrupt();
+      const caller = httpRequest((await second.getUrl()) + url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+      });
+      caller.on('error', () => undefined);
+      caller.end(JSON.stringify(retry));
+      await until(() =>
+        Promise.resolve(
+          JSON.stringify(terminalLog.mock.calls).includes('qr_create_joined'),
+        ),
+      );
+      caller.destroy();
+      await until(async () => (await ticket()).state === 'committed');
+      expect((await send()).statusCode).toBe(201);
+      singleCreate();
+    });
+    it('does not invent success when the provider has no QR', async () => {
+      await setup();
+      await interrupt();
+      latestQr = { instance: { state: 'open' } };
+      expect((await send()).statusCode).toBe(502);
+      singleCreate();
+    });
+    it('does not publish a QR if the remote identity changes while reading it', async () => {
+      await setup();
+      await interrupt();
+      delays['/instance/connect/fixture'] = 150;
+      const pending = send().then((result) => result.statusCode);
+      await until(() =>
+        Promise.resolve(calls.includes('/instance/connect/fixture')),
+      );
+      session!.id = 'different-id';
+      expect(await pending).toBe(409);
+      singleCreate();
+    });
+    it('retains the first provider timeout without extending the original deadline', async () => {
+      await setup();
+      values.QR_REQUEST_TIMEOUT_MS = 1550;
+      values.QR_PROVIDER_TIMEOUT_MS = 400;
+      delays[create] = 2000;
+      await interrupt();
+      values.QR_REQUEST_TIMEOUT_MS = 6000;
+      const result = await send();
+      expect(result.statusCode).toBe(408);
+      expect(result.json()).toMatchObject({ error: 'REQUEST_TIMEOUT' });
+      expect((await ticket()).state).toBe('uncertain');
+      expect(calls.filter((path) => path === create)).toHaveLength(1);
+      expect(db.instance.create).not.toHaveBeenCalled();
+    });
+    it('keeps an in-flight create alive when the product is switched off', async () => {
+      await setup();
+      await interrupt();
+      values.QR_CREATE_RESUME_PRODUCT_IDS = '';
+      await until(async () => (await ticket()).state === 'committed');
+      expect((await send()).statusCode).toBe(409);
+      singleCreate();
+    });
+    it('preserves the response of the required webhook and applies it only once', async () => {
+      await setup();
+      prisma.productDefaultWebhook.findUnique.mockResolvedValue({
+        enabled: true,
+        url: 'https://fixture.invalid',
+        events: [],
+      });
+      await interrupt();
+      const result = await send();
+      expect(result.statusCode).toBe(201);
+      expect(result.json()).toMatchObject({
+        webhook: { enabled: true },
+        qrcode: latestQr,
+      });
+      expect(
+        calls.filter((path) => path.startsWith('/webhook/set/')),
+      ).toHaveLength(1);
+      singleCreate();
+    });
+    it('preserves the real gateway error and keeps unknown outcomes reserved', async () => {
+      await setup();
+      responseStatuses[create] = 502;
+      expect((await send()).statusCode).toBe(502);
+      expect((await ticket()).state).toBe('uncertain');
+      expect((await send()).statusCode).toBe(409);
+      expect(calls.filter((x) => x === create)).toHaveLength(1);
+    });
+    it.each(['admin', 'disabled', 'noQR'])(
+      'preserves cancellation for %s',
+      async (mode) => {
+        await setup();
+        if (mode === 'disabled')
+          values.QR_CREATE_RESUME_PRODUCT_IDS = 'another-product';
+        const path =
+          mode === 'admin'
+            ? '/api/v1/admin/products/product-fixture/instances'
+            : url;
+        const caller = httpRequest(hubUrl + path, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+        });
+        caller.on('error', () => undefined);
+        caller.end(JSON.stringify({ ...payload, qrcode: mode !== 'noQR' }));
+        await started;
+        caller.destroy();
+        await until(async () => (await ticket()).state === 'uncertain');
+        expect((await ticket()).errorCode).toBe('transport_unknown');
+        expect(db.qrCreateDelivery.create).not.toHaveBeenCalled();
+      },
     );
   });
 

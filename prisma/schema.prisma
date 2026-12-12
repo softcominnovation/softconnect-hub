@@ -223,6 +223,7 @@ model Instance {
 }
 
 model InstanceProvisioning {
+  qrDelivery         QrCreateDelivery?
   id                 String    @id @default(uuid())
   productId          String
   vpsProviderId      String
@@ -249,6 +250,21 @@ model InstanceProvisioning {
 
   @@index([state, leaseExpiresAt])
   @@index([instanceId])
+  @@index([productId, instanceName, createdAt])
+}
+
+model QrCreateDelivery {
+  provisioningId  String               @id
+  provisioning    InstanceProvisioning @relation(fields: [provisioningId], references: [id], onDelete: Cascade)
+  version         Int                  @default(1)
+  state           String               @default("pending")
+  windowMs        Int
+  expiresAt       DateTime
+  encryptedResult String?
+  abandonedAt     DateTime?
+  deliveredAt     DateTime?
+
+  @@index([expiresAt])
 }
 
 model EvolutionReconciliation {

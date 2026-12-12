@@ -471,13 +471,16 @@ export class EvolutionHttpService {
     execution.callTimeoutMs = timeoutMs;
 
     try {
-      if (operation === 'create' && execution.createOutcome)
+      if (operation === 'create' && execution.createOutcome) {
+        execution.assertActive();
+        if (execution.delivery) execution.delivery.dispatched = true;
         execution.createOutcome = {
           ...execution.createOutcome,
           result: 'unknown',
           code: 'dispatch_started',
           observedAt: new Date().toISOString(),
         };
+      }
       const response = await this.client.request<T>({
         method,
         url: `${vpsUrl}${path}`,

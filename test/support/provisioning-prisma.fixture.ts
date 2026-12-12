@@ -62,3 +62,75 @@ export function provisionPersistence<T>(target: T): T {
   });
   return target;
 }
+
+export function enableDeliveryFixture(target: unknown) {
+  const db = target as any;
+  let delivery: any = null;
+  const read = () =>
+    db.instanceProvisioning.findUnique({ where: { id: 'intent-fixture' } });
+  db.instanceProvisioning.findFirst.mockImplementation(
+    async ({ where, select }: any) => {
+      const row = await read();
+      if (
+        !row ||
+        (where.productId && row.productId !== where.productId) ||
+        (where.instanceName && row.instanceName !== where.instanceName) ||
+        (where.state && !where.state.in.includes(row.state))
+      )
+        return null;
+      return select?.qrDelivery
+        ? { ...row, qrDelivery: delivery, product: { isActive: true } }
+        : row;
+    },
+  );
+  db.instance.findFirst.mockImplementation(async ({ where, include }: any) => {
+    const instance = await db.instance.findUniqueOrThrow({});
+    if (
+      !instance ||
+      (where.id && where.id !== instance.id) ||
+      (where.providerInstanceId &&
+        where.providerInstanceId !== instance.providerInstanceId)
+    )
+      return null;
+    return include?.vpsProvider
+      ? {
+          ...instance,
+          vpsProvider: await db.vpsProvider.findUnique({
+            where: { id: instance.vpsProviderId },
+          }),
+        }
+      : instance;
+  });
+  db.qrCreateDelivery = {
+    create: jest.fn(
+      async ({ data }) =>
+        (delivery = { version: 1, state: 'pending', ...data }),
+    ),
+    findUnique: jest.fn(async () => delivery),
+    findUniqueOrThrow: jest.fn(async () => delivery),
+    updateMany: jest.fn(async ({ where, data }) => {
+      const row = await read();
+      if (
+        !delivery ||
+        where.provisioningId !== delivery.provisioningId ||
+        (where.state &&
+          (typeof where.state === 'string'
+            ? where.state !== delivery.state
+            : !where.state.in.includes(delivery.state))) ||
+        (where.expiresAt?.gt && where.expiresAt.gt >= delivery.expiresAt) ||
+        (where.provisioning &&
+          (where.provisioning.state !== row.state ||
+            where.provisioning.instanceId !== row.instanceId))
+      )
+        return { count: 0 };
+      delivery = { ...delivery, ...data };
+      return { count: 1 };
+    }),
+    deleteMany: jest.fn(async ({ where }) => {
+      if (!delivery || delivery.expiresAt > where.expiresAt.lte)
+        return { count: 0 };
+      delivery = null;
+      return { count: 1 };
+    }),
+  };
+}

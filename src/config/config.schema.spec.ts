@@ -132,10 +132,24 @@ describe('QR timeout configuration', () => {
     expect(configSchema.parse(environment)).toMatchObject({
       QR_REQUEST_TIMEOUT_MS: 60000,
       QR_PROVIDER_TIMEOUT_MS: 50000,
+      QR_CREATE_RESUME_PRODUCT_IDS: '',
+      QR_CREATE_RESUME_WINDOW_MS: 30000,
       PROXY_TIMEOUT_MS: 15000,
       PROXY_MAX_RETRIES: 1,
     });
   });
+
+  it.each([999, 120001, Infinity, 1500.5])(
+    'rejects invalid create resume window %s',
+    (windowMs) => {
+      expect(
+        configSchema.safeParse({
+          ...environment,
+          QR_CREATE_RESUME_WINDOW_MS: windowMs,
+        }).success,
+      ).toBe(false);
+    },
+  );
 
   it.each([0, -1, Infinity, NaN, 1.5])(
     'rejects provider timeout %s',

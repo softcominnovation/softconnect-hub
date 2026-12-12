@@ -69,11 +69,16 @@ export class TimeoutInterceptor implements NestInterceptor {
     );
     const request = context.switchToHttp().getRequest<QrHttpRequest>();
     const body = request.body as { qrcode?: unknown } | undefined;
-    if (profile === 'connect' || profile === 'create') {
+    if (
+      profile === 'connect' ||
+      profile === 'create' ||
+      profile === 'data-create'
+    ) {
       return this.interceptQr(
         context,
         next,
         profile === 'connect' || body?.qrcode === true,
+        profile === 'data-create',
       );
     }
     return next.handle().pipe(
@@ -228,6 +233,7 @@ export class TimeoutInterceptor implements NestInterceptor {
     context: ExecutionContext,
     next: CallHandler,
     qr = true,
+    dataCreate = false,
   ): Observable<unknown> {
     const request = context.switchToHttp().getRequest<QrHttpRequest>();
     const reply = context.switchToHttp().getResponse<FastifyReply>();
@@ -241,6 +247,41 @@ export class TimeoutInterceptor implements NestInterceptor {
       qr ? undefined : Math.min(1000, Math.floor(this.timeoutMs / 10)),
     );
     request.qrExecution = execution;
+    const productId = (
+      request as QrHttpRequest & { product?: { productId: string } }
+    ).product?.productId;
+    const products = this.config.get<string>(
+      'QR_CREATE_RESUME_PRODUCT_IDS',
+      '',
+    );
+    if (
+      dataCreate &&
+      qr &&
+      productId &&
+      typeof products === 'string' &&
+      products.split(',').some((id) => id.trim() === productId)
+    ) {
+      execution.delivery = {
+        windowMs:
+          this.config.get<number>('QR_CREATE_RESUME_WINDOW_MS', 30000) ?? 30000,
+        requestId: request.id,
+        watchWrite: (record) => {
+          const raw = reply.raw;
+          const settled = (complete: boolean) => {
+            raw.removeListener('finish', written);
+            raw.removeListener('close', closed);
+            record(complete && raw.statusCode === 201);
+          };
+          const written = () => settled(true);
+          const closed = () => settled(raw.writableFinished);
+          if (raw.destroyed || raw.writableFinished) closed();
+          else {
+            raw.once('finish', written);
+            raw.once('close', closed);
+          }
+        },
+      };
+    }
 
     return new Observable((subscriber) => {
       let inner: Subscription | undefined;
@@ -256,8 +297,8 @@ export class TimeoutInterceptor implements NestInterceptor {
         subscriber.error(error);
       };
       const abandon = () => {
-        execution.abort('client_disconnected');
-        fail(new QrTimeoutException('client_disconnected'));
+        execution.disconnect();
+        subscriber.error(new QrTimeoutException('client_disconnected'));
       };
       const onClose = () => {
         if (!reply.raw.writableFinished) abandon();

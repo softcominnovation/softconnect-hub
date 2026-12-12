@@ -94,6 +94,13 @@ export const configSchema = z
       .max(2147483647)
       .default(60000),
     QR_PROVIDER_TIMEOUT_MS: z.coerce.number().int().positive().default(50000),
+    QR_CREATE_RESUME_PRODUCT_IDS: z.string().default(''),
+    QR_CREATE_RESUME_WINDOW_MS: z.coerce
+      .number()
+      .int()
+      .min(1000)
+      .max(120000)
+      .default(30000),
     PROXY_MAX_RETRIES: z.coerce.number().int().min(0).default(1),
     CIRCUIT_BREAKER_THRESHOLD: z.coerce.number().int().positive().default(5),
     CIRCUIT_BREAKER_RESET_MS: z.coerce.number().int().positive().default(30000),
