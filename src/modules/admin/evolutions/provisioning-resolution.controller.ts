@@ -27,7 +27,10 @@ import { EvolutionInputPipe } from './evolution.dto';
 export const resolutionSchema = z
   .object({
     expectedRevision: z.number().int().min(0),
-    action: z.enum(['reconcile', 'release_absent']),
+    action: z.enum(['reconcile', 'release_absent', 'delete_remote']),
+    confirmedName: z.string().min(1).optional(),
+    expectedRemoteId: z.string().min(1).max(256).optional(),
+    expectedProviderRevision: z.number().int().min(0).optional(),
     reason: z.string().trim().min(1).max(500),
     acknowledgeUncertainOutcome: z.boolean().optional(),
     confirmExecutorsDrained: z.boolean().optional(),
@@ -35,9 +38,17 @@ export const resolutionSchema = z
   .strict()
   .refine(
     (value) =>
-      value.action !== 'release_absent' ||
+      value.action === 'reconcile' ||
       value.acknowledgeUncertainOutcome === true,
     'Confirmação da incerteza obrigatória',
+  )
+  .refine(
+    (v) =>
+      v.action !== 'delete_remote' ||
+      (v.confirmedName &&
+        v.expectedRemoteId &&
+        v.expectedProviderRevision !== undefined),
+    'Confirme o nome, o ID remoto e a revisão do provedor',
   );
 export const provisioningQuerySchema = z
   .object({
@@ -79,6 +90,17 @@ export class ProvisioningResolutionController {
   ) {
     return this.service.list(providerId, query);
   }
+  @Get(':provisioningId/remote')
+  @ApiOperation({
+    summary: 'Conferir a sessão atual antes de resolver uma pendência',
+  })
+  inspect(
+    @Param('providerId', ParseUUIDPipe) providerId: string,
+    @Param('provisioningId', ParseUUIDPipe) id: string,
+  ) {
+    return this.service.inspect(providerId, id);
+  }
+
   @Post(':provisioningId/resolve')
   @HttpCode(200)
   @ApiBody({
@@ -88,11 +110,23 @@ export class ProvisioningResolutionController {
       required: ['expectedRevision', 'action', 'reason'],
       properties: {
         expectedRevision: { type: 'integer', minimum: 0 },
-        action: { type: 'string', enum: ['reconcile', 'release_absent'] },
+        action: {
+          type: 'string',
+          enum: ['reconcile', 'release_absent', 'delete_remote'],
+        },
+        confirmedName: {
+          type: 'string',
+          description: 'Nome exato confirmado para apagar',
+        },
+        expectedRemoteId: {
+          type: 'string',
+          description: 'ID observado na consulta remota',
+        },
+        expectedProviderRevision: { type: 'integer', minimum: 0 },
         reason: { type: 'string', minLength: 1, maxLength: 500 },
         acknowledgeUncertainOutcome: {
           type: 'boolean',
-          description: 'Obrigatório true para release_absent',
+          description: 'Obrigatório true para liberar ou apagar',
         },
         confirmExecutorsDrained: {
           type: 'boolean',
@@ -104,7 +138,7 @@ export class ProvisioningResolutionController {
   })
   @ApiOperation({
     summary:
-      'Reconciliar ou liberar ausência confirmada; ação administrativa auditada',
+      'Reconciliar, liberar nome ausente ou excluir sessão confirmada na Evolution',
   })
   resolve(
     @Param('providerId', ParseUUIDPipe) providerId: string,

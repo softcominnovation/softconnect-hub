@@ -64,6 +64,8 @@ const cache = {
 } as unknown as CacheService;
 let remote: Map<string, InstanceDto[]>;
 const adapter = {
+  fetchInstance: jest.fn(),
+  connectInstance: jest.fn(),
   fetchInstances: jest.fn((ctx: ProviderContext) =>
     Promise.resolve(remote.get(ctx.providerUrl) ?? []),
   ),
@@ -446,6 +448,88 @@ describe('Phase02 — PostgreSQL admission and recovery', () => {
     });
     expect(adapter.createInstance).not.toHaveBeenCalled();
   });
+
+  it.each([false, true])(
+    'fences a dead QR executor, recovers one result and purges its ciphertext (capacity=%s)',
+    async (capacity) => {
+      const host = await provider();
+      const p = await product([host], capacity);
+      const dto = {
+        instanceName: 'qr-restart-' + p.id,
+        qrcode: true,
+        token: 'client-token',
+      };
+      const channel = () => ({
+        windowMs: 30000,
+        requestId: randomUUID(),
+        watchWrite: jest.fn((done: (sent: boolean) => void) => done(true)),
+      });
+      const execution = budget();
+      execution.delivery = channel();
+      const { ticket } = await a.provisioning.prepare(p.id, dto, execution);
+      await a.provisioning.markCreating(ticket, execution);
+      const remoteId = randomUUID();
+      const where = { provisioningId: ticket.id };
+      await prisma.qrCreateDelivery.update({
+        where,
+        data: { state: 'abandoned', abandonedAt: new Date() },
+      });
+      await a.provisioning.recordOutcome(ticket, {
+        ...evidence('succeeded', 'remote_success'),
+        remoteId,
+      });
+      const current = {
+        id: remoteId,
+        instanceName: dto.instanceName,
+        status: 'connecting',
+      };
+      remote.set(host.providerUrl, [current]);
+      adapter.fetchInstance.mockResolvedValue(current);
+      adapter.connectInstance
+        .mockReset()
+        .mockResolvedValue({ code: 'rotated-code' });
+      await expire(ticket.id);
+      await Promise.all([
+        a.recovery.recover(ticket.id),
+        b.recovery.recover(ticket.id),
+      ]);
+      await expect(a.provisioning.assertOwned(ticket)).rejects.toMatchObject({
+        status: 409,
+      });
+      const row = await prisma.instanceProvisioning.findUniqueOrThrow({
+        where: { id: ticket.id },
+      });
+      expect(row.state).toBe('committed');
+      const retry = budget();
+      retry.delivery = channel();
+      await expect(
+        b.provisioning.resumption.resume(p.id, dto, retry),
+      ).resolves.toMatchObject({
+        hubId: row.instanceId,
+        instanceId: remoteId,
+        qrcode: { code: 'rotated-code' },
+      });
+      expect(adapter.createInstance).not.toHaveBeenCalled();
+      expect(adapter.connectInstance).toHaveBeenCalledTimes(1);
+      expect(await prisma.instance.count({ where: { productId: p.id } })).toBe(
+        1,
+      );
+      expect(
+        await prisma.instanceProvisioning.count({ where: { productId: p.id } }),
+      ).toBe(1);
+      const stored = await prisma.qrCreateDelivery.findUniqueOrThrow({ where });
+      expect(stored.encryptedResult).not.toContain('rotated-code');
+      await prisma.qrCreateDelivery.update({
+        where,
+        data: { expiresAt: new Date(0) },
+      });
+      await b.recovery.scan();
+      expect(await prisma.qrCreateDelivery.findUnique({ where })).toBeNull();
+      expect(await prisma.instance.count({ where: { productId: p.id } })).toBe(
+        1,
+      );
+    },
+  );
 
   it('does not lose a cleanup cause during abandon', async () => {
     const host = await provider();

@@ -10,6 +10,7 @@ export interface ProvisioningPayload {
   request: CreateInstanceDto;
   webhook?: InstanceDefaultWebhookConfig;
   webhookApplied: boolean;
+  delivery?: { windowMs: number; providerRevision: number; webhook?: unknown };
 }
 
 export function encodePayload(payload: ProvisioningPayload, key: string) {

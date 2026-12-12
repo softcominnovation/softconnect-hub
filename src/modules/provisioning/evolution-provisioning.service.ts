@@ -31,6 +31,11 @@ import {
 } from './evolution-locks';
 import { normalizeInventory } from './evolution-occupancy';
 import {
+  QrCreateResumption,
+  qrRequestHash,
+  type CreateResult,
+} from './qr-create-resumption';
+import {
   decodePayload,
   encodePayload,
   ProvisioningPayload,
@@ -41,20 +46,24 @@ export type ProvisioningTicket = Pick<
   'id' | 'productId' | 'vpsProviderId' | 'leaseOwner'
 >;
 export type PreparedProvisioning = {
-  ticket: ProvisioningTicket;
+  ticket: InstanceProvisioning;
   provider: VpsProvider;
   payload: ProvisioningPayload;
 };
 
 @Injectable()
 export class EvolutionProvisioningService {
+  readonly resumption: QrCreateResumption;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly inventory: EvolutionInventoryService,
     private readonly adapters: AdapterResolverService,
     private readonly config: ConfigService,
     private readonly cache: CacheService,
-  ) {}
+  ) {
+    this.resumption = new QrCreateResumption(prisma, adapters, config);
+  }
 
   private get key() {
     return this.config.getOrThrow<string>('ENCRYPTION_KEY');
@@ -343,6 +352,13 @@ export class EvolutionProvisioningService {
             throw new ConflictException(
               'Nome de instância já utilizado ou em resolução',
             );
+          const channel = execution.delivery;
+          if (channel) {
+            payload.delivery = {
+              windowMs: channel.windowMs,
+              providerRevision: current.provider.configurationRevision,
+            };
+          }
           const ticket = await tx.instanceProvisioning.create({
             data: {
               productId,
@@ -350,7 +366,9 @@ export class EvolutionProvisioningService {
               linkProductId: productId,
               linkVpsProviderId: providerId,
               instanceName: dto.instanceName,
-              requestHash: hashSHA256(JSON.stringify(dto)),
+              requestHash: channel
+                ? qrRequestHash(dto, this.key)
+                : hashSHA256(JSON.stringify(dto)),
               encryptedRequest: encodePayload(payload, this.key),
               leaseOwner: randomUUID(),
               leaseExpiresAt: new Date(
@@ -358,6 +376,17 @@ export class EvolutionProvisioningService {
               ),
             },
           });
+          if (channel) {
+            await tx.qrCreateDelivery.create({
+              data: {
+                provisioningId: ticket.id,
+                windowMs: channel.windowMs,
+                expiresAt: new Date(
+                  Date.now() + execution.remainingMs + channel.windowMs,
+                ),
+              },
+            });
+          }
           await advanceOccupancy(tx, providerId);
           return { ticket, provider: current.provider, payload };
         });
@@ -527,11 +556,13 @@ export class EvolutionProvisioningService {
     });
   }
 
-  async markWebhookApplied(ticket: ProvisioningTicket) {
+  async markWebhookApplied(ticket: ProvisioningTicket, webhook?: unknown) {
     await this.prisma.$transaction(async (tx) => {
       await lockProvider(tx, ticket.vpsProviderId);
       const row = await this.owned(tx, ticket);
       const payload = decodePayload(row.encryptedRequest, this.key);
+      if (payload.delivery && webhook !== undefined)
+        payload.delivery.webhook = webhook;
       await tx.instanceProvisioning.update({
         where: { id: row.id },
         data: {
@@ -545,17 +576,32 @@ export class EvolutionProvisioningService {
     });
   }
 
-  async finish(ticket: ProvisioningTicket) {
+  async finish(ticket: ProvisioningTicket, response?: CreateResult) {
     await this.prisma.$transaction(async (tx) => {
       await lockProduct(tx, ticket.productId);
       await lockProvider(tx, ticket.vpsProviderId);
       const row = await this.owned(tx, ticket);
+      const payload = decodePayload(row.encryptedRequest, this.key);
       if (
         !['creating', 'uncertain'].includes(row.state) ||
         !row.instanceId ||
-        !decodePayload(row.encryptedRequest, this.key).webhookApplied
+        !payload.webhookApplied
       )
         throw new ConflictException('Criação ainda não confirmada');
+      if (payload.delivery && response) {
+        await this.resumption.publish(
+          tx,
+          row,
+          {
+            ...response,
+            ...(payload.delivery.webhook !== undefined
+              ? { webhook: payload.delivery.webhook }
+              : {}),
+          },
+          payload.delivery.providerRevision,
+          payload.delivery.windowMs,
+        );
+      }
       await tx.instanceProvisioning.update({
         where: { id: row.id },
         data: {
@@ -624,6 +670,7 @@ export class EvolutionProvisioningService {
         return;
       const evidence = readEvidence(row.outcomeEvidence);
       const noInstance =
+        !evidence.deletion &&
         !row.instanceId &&
         !row.providerInstanceId &&
         row.state !== 'cleanup_pending';

@@ -70,7 +70,10 @@ import { decryptAES256GCM } from '../../common/crypto.util';
 import { CacheService } from '../../cache/cache.service';
 import { invalidateInstanceCache } from '../../cache/instance-cache';
 import { PrismaService } from '../../prisma/prisma.service';
-import { EvolutionProvisioningService } from '../provisioning/evolution-provisioning.service';
+import {
+  EvolutionProvisioningService,
+  type PreparedProvisioning,
+} from '../provisioning/evolution-provisioning.service';
 import { AdapterResolverService } from '../../providers/adapter-resolver.service';
 import {
   ConnectInstanceDto,
@@ -114,12 +117,35 @@ export class InstanceService {
       this.config.get<number>('PROXY_TIMEOUT_MS', 15000),
     );
     execution.productId = product.productId;
-    const prepared = await this.provisioning.prepare(
-      product.productId,
-      dto,
-      execution,
-    );
+    const channel = execution.delivery;
+    const resume = () =>
+      this.provisioning.resumption.resume(product.productId, dto, execution);
+    if (channel) {
+      const replay = await resume();
+      if (replay) return replay;
+    }
+    let prepared: PreparedProvisioning;
+    try {
+      prepared = await this.provisioning.prepare(
+        product.productId,
+        dto,
+        execution,
+      );
+    } catch (error) {
+      if (channel && error instanceof ConflictException) {
+        const replay = await resume();
+        if (replay) return replay;
+      }
+      throw error;
+    }
     const { ticket, payload } = prepared;
+    if (channel) this.provisioning.resumption.observe(ticket, channel);
+    const deadline = channel
+      ? setTimeout(
+          () => execution.abort('request_timeout'),
+          execution.remainingMs,
+        )
+      : undefined;
     execution.createOutcome = {
       result: 'not_sent',
       code: 'before_dispatch',
@@ -179,7 +205,10 @@ export class InstanceService {
             },
           );
           if (payload.webhook)
-            await this.provisioning.markWebhookApplied(ticket);
+            await this.provisioning.markWebhookApplied(
+              ticket,
+              withoutRelayToken(applied.webhook),
+            );
           if (applied.webhook !== undefined)
             response.webhook = withoutRelayToken(applied.webhook);
           if (applied.proxy !== undefined) response.proxy = applied.proxy;
@@ -258,17 +287,15 @@ export class InstanceService {
               }),
             );
         } catch {
-          // Required work is complete; a cancelled optional proxy must not keep
-          // a creation uncertain or cause a background proxy attempt.
-          await this.provisioning.finish(ticket);
-          execution.assertActive();
-          this.logger.warn(
-            'event=instance_default_proxy_unconfirmed reason=transport_error',
-          );
-          return response;
+          if (!execution.signal.aborted)
+            this.logger.warn(
+              'event=instance_default_proxy_unconfirmed reason=transport_error',
+            );
         }
       }
-      await this.provisioning.finish(ticket);
+      await this.provisioning.finish(ticket, response);
+      if (channel)
+        await this.provisioning.resumption.originalWrite(ticket, channel);
       execution.assertActive();
       return response;
     } catch (error) {
@@ -297,6 +324,7 @@ export class InstanceService {
       );
       throw error;
     } finally {
+      clearTimeout(deadline);
       // Terminal states are untouched; uncertain work stays on the same host.
       try {
         await this.provisioning.abandon(ticket);

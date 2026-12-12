@@ -1,41 +1,35 @@
-import { ExecutionContext, UnauthorizedException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import {
   FastifyAdapter,
   NestFastifyApplication,
 } from '@nestjs/platform-fastify';
-import { JwtGuard } from '../../../auth/jwt.guard';
+import { signJwt } from '../../../common/crypto.util';
 import { ProvisioningResolutionService } from '../../provisioning/provisioning-resolution.service';
 import { ProvisioningResolutionController } from './provisioning-resolution.controller';
 
 describe('Provisioning administrative HTTP contract', () => {
   let app: NestFastifyApplication;
-  const service = { list: jest.fn(), resolve: jest.fn() };
+  const service = { list: jest.fn(), inspect: jest.fn(), resolve: jest.fn() };
   const prefix =
     '/admin/evolutions/11111111-1111-4111-8111-111111111111/provisioning';
   const url = prefix + '/22222222-2222-4222-8222-222222222222/resolve';
-  const headers = { authorization: 'Bearer fixture-admin' };
+  const secret = 'test-admin-contract';
+  const bearer = (claims: Record<string, unknown>) => ({
+    authorization: 'Bearer ' + signJwt(claims, secret, 3600),
+  });
+  const headers = bearer({ sub: 'fixture-admin' });
   beforeAll(async () => {
     const module = await Test.createTestingModule({
       controllers: [ProvisioningResolutionController],
       providers: [
         { provide: ProvisioningResolutionService, useValue: service },
-      ],
-    })
-      .overrideGuard(JwtGuard)
-      .useValue({
-        canActivate(context: ExecutionContext) {
-          const request = context.switchToHttp().getRequest<{
-            headers: Record<string, string>;
-            admin?: { sub: string };
-          }>();
-          if (request.headers.authorization !== headers.authorization)
-            throw new UnauthorizedException();
-          request.admin = { sub: 'fixture-admin' };
-          return true;
+        {
+          provide: ConfigService,
+          useValue: new ConfigService({ JWT_SECRET: secret }),
         },
-      })
-      .compile();
+      ],
+    }).compile();
     app = module.createNestApplication<NestFastifyApplication>(
       new FastifyAdapter(),
       { logger: false },
@@ -49,6 +43,49 @@ describe('Provisioning administrative HTTP contract', () => {
     service.resolve.mockResolvedValue({ state: 'released', revision: 4 });
   });
   afterAll(() => app.close());
+  it.each([
+    { sub: 'admin' },
+    { sub: 'operator', type: 'admin' },
+    { sub: 'operator', type: 'user' },
+  ])(
+    'accepts existing administrative JWTs on all three routes (%j)',
+    async (claims) => {
+      const headers = bearer(claims);
+      expect(
+        (await app.inject({ method: 'GET', url: prefix, headers })).statusCode,
+      ).toBe(200);
+      expect(
+        (
+          await app.inject({
+            method: 'GET',
+            url: url.replace('/resolve', '/remote'),
+            headers,
+          })
+        ).statusCode,
+      ).toBe(200);
+      const payload = {
+        action: 'reconcile',
+        expectedRevision: 3,
+        reason: 'inspect',
+      };
+      expect(
+        (
+          await app.inject({
+            method: 'POST',
+            url,
+            headers,
+            payload,
+          })
+        ).statusCode,
+      ).toBe(200);
+      expect(service.resolve).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.any(String),
+        payload,
+        claims.sub,
+      );
+    },
+  );
   it('requires administrative authentication; product key alone does not pass the guard', async () => {
     expect(
       (
@@ -91,6 +128,12 @@ describe('Provisioning administrative HTTP contract', () => {
       { action: 'release_absent', expectedRevision: 1, reason: 'inspect' },
       { action: 'reconcile', expectedRevision: -1, reason: 'inspect' },
       { action: 'reconcile', expectedRevision: 1, reason: '' },
+      {
+        action: 'delete_remote',
+        expectedRevision: 3,
+        reason: 'checked',
+        acknowledgeUncertainOutcome: true,
+      },
       {
         action: 'reconcile',
         expectedRevision: 1,

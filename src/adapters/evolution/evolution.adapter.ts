@@ -146,6 +146,9 @@ export class EvolutionAdapter implements WhatsAppProvider {
       '/instance/fetchInstances',
       undefined,
       { instanceName },
+      ...(ctx.execution
+        ? [{ execution: ctx.execution, operation: 'lookup' as const }]
+        : []),
     );
 
     // Evolution devolve array mesmo filtrando por instanceName
@@ -173,7 +176,7 @@ export class EvolutionAdapter implements WhatsAppProvider {
       (inst.instanceName as string | undefined) ||
       (inst.name as string | undefined) ||
       (nested?.instanceName as string | undefined) ||
-      instanceName;
+      (ctx.strictInventory ? '' : instanceName);
 
     const id =
       (inst.id as string | undefined) ||
@@ -257,7 +260,7 @@ export class EvolutionAdapter implements WhatsAppProvider {
       'delete',
       ctx.providerUrl,
       ctx.providerApiKey,
-      `/instance/delete/${instanceName}`,
+      `/instance/delete/${encodeURIComponent(instanceName)}`,
       undefined,
       undefined,
       ctx.execution

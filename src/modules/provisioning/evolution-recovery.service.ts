@@ -20,6 +20,7 @@ import {
 } from './evolution-locks';
 import { normalizeInventory, remoteToken } from './evolution-occupancy';
 import { decodePayload } from './provisioning-payload';
+import { withoutRelayToken } from '../webhook/relay-configuration';
 
 @Injectable()
 export class EvolutionRecoveryService
@@ -94,11 +95,29 @@ export class EvolutionRecoveryService
     if (this.running || this.stopped) return;
     this.running = true;
     try {
+      try {
+        await this.prisma.qrCreateDelivery.deleteMany({
+          where: { expiresAt: { lte: new Date() } },
+        });
+      } catch {
+        this.logger.error('event=qr_delivery_purge_failed');
+      }
       const due = {
         OR: [{ leaseExpiresAt: null }, { leaseExpiresAt: { lte: new Date() } }],
       };
       const rows = await this.prisma.instanceProvisioning.findMany({
-        where: { ...due, state: { in: OPEN_PROVISIONING_STATES } },
+        where: {
+          ...due,
+          state: { in: OPEN_PROVISIONING_STATES },
+          AND: [
+            {
+              OR: [
+                { errorCode: null },
+                { errorCode: { not: 'admin_delete_unconfirmed' } },
+              ],
+            },
+          ],
+        },
         orderBy: [{ updatedAt: 'asc' }, { id: 'asc' }],
         take: 5,
       });
@@ -150,6 +169,9 @@ export class EvolutionRecoveryService
       ticket = claimed ?? (await this.claim(id, execution));
       if (!ticket) return;
       const evidence = readEvidence(ticket.outcomeEvidence);
+      // An interrupted administrative DELETE needs a fresh observation and
+      // confirmation. Recovery must not adopt or delete a replacement session.
+      if (evidence.deletion) return;
       if (
         !ticket.instanceId &&
         !ticket.providerInstanceId &&
@@ -217,7 +239,7 @@ export class EvolutionRecoveryService
           );
         return;
       }
-      await this.provisioning.recordCreated(ticket, {
+      const instance = await this.provisioning.recordCreated(ticket, {
         instanceName: ticket.instanceName,
         instanceId: session.providerInstanceId,
         status: session.status ?? 'disconnected',
@@ -226,10 +248,16 @@ export class EvolutionRecoveryService
         if (!adapter.applyInstanceDefaults) return;
         execution.assertActive();
         await this.provisioning.assertOwned(ticket);
+        let webhook: unknown;
         try {
-          await adapter.applyInstanceDefaults(ctx, ticket.instanceName, {
-            webhook: payload.webhook,
-          });
+          const applied = await adapter.applyInstanceDefaults(
+            ctx,
+            ticket.instanceName,
+            {
+              webhook: payload.webhook,
+            },
+          );
+          webhook = withoutRelayToken(applied.webhook);
         } catch (error) {
           if (
             !execution.signal.aborted &&
@@ -239,9 +267,14 @@ export class EvolutionRecoveryService
             await this.provisioning.markCleanup(ticket);
           throw error;
         }
-        await this.provisioning.markWebhookApplied(ticket);
+        await this.provisioning.markWebhookApplied(ticket, webhook);
       }
-      await this.provisioning.finish(ticket);
+      await this.provisioning.finish(ticket, {
+        hubId: instance.id,
+        instanceName: ticket.instanceName,
+        instanceId: session.providerInstanceId,
+        status: session.status ?? 'disconnected',
+      });
     } catch {
       if (ticket) {
         try {

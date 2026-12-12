@@ -7,7 +7,7 @@ import type { FastifyRequest } from 'fastify';
 import type { QrRequestContext } from '../qr-request-context';
 
 export const QR_TIMEOUT_PROFILE = 'qr-timeout-profile';
-export type QrTimeoutProfile = 'connect' | 'create';
+export type QrTimeoutProfile = 'connect' | 'create' | 'data-create';
 export type QrHttpRequest = FastifyRequest & {
   qrExecution?: QrRequestContext;
 };

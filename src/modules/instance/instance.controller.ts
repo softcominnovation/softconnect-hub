@@ -39,7 +39,7 @@ export class InstanceController {
   constructor(private readonly service: InstanceService) {}
 
   @Post('create')
-  @QrTimeout('create')
+  @QrTimeout('data-create')
   @ApiOperation({ summary: 'Criar instância no provider' })
   @ApiBody({ type: CreateInstanceDto })
   @ApiResponse({

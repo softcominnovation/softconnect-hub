@@ -22,6 +22,15 @@ export class QrTimeoutException extends RequestTimeoutException {
   }
 }
 
+export interface QrCreateChannel {
+  windowMs: number;
+  requestId: string;
+  watchWrite: (record: (finished: boolean) => void) => void;
+  onAbandon?: () => void;
+  dispatched?: boolean;
+  disconnected?: boolean;
+}
+
 export class QrRequestContext {
   private readonly controller = new AbortController();
   private readonly startedAt = performance.now();
@@ -36,6 +45,19 @@ export class QrRequestContext {
   lastOperation?: QrOperation;
   callTimeoutMs?: number;
   createOutcome?: CreateOutcome;
+  delivery?: QrCreateChannel;
+
+  disconnect() {
+    this.finish(499, 'client_disconnected');
+    if (this.delivery?.dispatched) {
+      if (!this.delivery.disconnected) {
+        this.delivery.disconnected = true;
+        this.delivery.onAbandon?.();
+      }
+    } else {
+      this.abort('client_disconnected');
+    }
+  }
 
   constructor(
     readonly timeoutMs: number,
