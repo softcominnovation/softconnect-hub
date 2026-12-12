@@ -1,6 +1,8 @@
+import type { CreateTrace } from '../../common/create-trace';
 import {
   BadRequestException,
   ConflictException,
+  HttpException,
   Injectable,
   NotFoundException,
   ServiceUnavailableException,
@@ -22,6 +24,12 @@ import type {
   CreateInstanceDto,
   InstanceCreatedDto,
 } from '../../providers/whatsapp-provider.interface';
+import {
+  Http500Release,
+  eligibleHttp500,
+  http500Enabled,
+  http500Target,
+} from './http500-release';
 import { EvolutionInventoryService } from './evolution-inventory.service';
 import {
   advanceOccupancy,
@@ -53,6 +61,7 @@ export type PreparedProvisioning = {
 
 @Injectable()
 export class EvolutionProvisioningService {
+  readonly http500: Http500Release;
   readonly resumption: QrCreateResumption;
 
   constructor(
@@ -62,6 +71,7 @@ export class EvolutionProvisioningService {
     private readonly config: ConfigService,
     private readonly cache: CacheService,
   ) {
+    this.http500 = new Http500Release(prisma, config);
     this.resumption = new QrCreateResumption(prisma, adapters, config);
   }
 
@@ -164,6 +174,56 @@ export class EvolutionProvisioningService {
     return { product, provider };
   }
 
+  private async retryHttp500(
+    candidate: InstanceProvisioning,
+    execution: QrRequestContext,
+  ) {
+    const trace = execution.trace;
+    trace?.bind(candidate);
+    trace?.emit('http500_verification_started', { source: 'retry' });
+    let ticket: InstanceProvisioning | undefined;
+    let released = false;
+    try {
+      const claim = await this.http500.claimRetry(candidate, execution);
+      ticket = claim.ticket;
+      const provider = claim.provider;
+      trace?.provider(provider.id, provider.label);
+      const adapter = this.adapters.resolve(provider.adapterType);
+      const ctx = this.context(provider, execution);
+      const check = await this.http500.observe(
+        ticket,
+        provider,
+        execution,
+        () => adapter.fetchInstances(ctx),
+        true,
+      );
+      released = !!check.released;
+      if (!released)
+        await this.noteRecovery(ticket, 'http500_session_observed');
+    } catch {
+      trace?.emit(
+        'http500_verification_failed',
+        {
+          source: 'retry',
+          reason: ticket ? 'observation_or_state_changed' : 'not_claimed',
+          decision: 'keep_reserved',
+        },
+        'warn',
+      );
+      if (ticket)
+        await this.noteRecovery(ticket, 'recovery_failed').catch(() =>
+          trace?.emit('evolution_recovery_evidence_failed', {}, 'error'),
+        );
+    } finally {
+      if (ticket && !released) await this.abandon(ticket, trace);
+    }
+    execution.assertActive();
+    if (!released)
+      throw new ServiceUnavailableException(
+        'Verificação da criação em andamento. Tente novamente.',
+      );
+  }
+
   async prepare(
     productId: string,
     dto: CreateInstanceDto,
@@ -175,6 +235,10 @@ export class EvolutionProvisioningService {
     });
     if (!product) throw new NotFoundException('Produto não encontrado');
     if (!product.isActive) throw new BadRequestException('Produto inativo');
+    execution.trace?.emit('instance_admission_started', {
+      productName: product.name,
+      allocationMode: product.allocationMode,
+    });
     const pending = await this.prisma.instanceProvisioning.findFirst({
       where: {
         productId,
@@ -182,10 +246,30 @@ export class EvolutionProvisioningService {
         state: { in: OPEN_PROVISIONING_STATES },
       },
     });
-    if (pending)
+    if (
+      pending &&
+      execution.delivery &&
+      dto.qrcode === true &&
+      eligibleHttp500(pending) &&
+      http500Enabled(this.config, productId) &&
+      pending.requestHash === qrRequestHash(dto, this.key)
+    ) {
+      await this.retryHttp500(pending, execution);
+      execution.trace?.endAttempt();
+    } else if (pending) {
+      execution.trace?.emit(
+        'instance_conflict',
+        {
+          reason: 'pending',
+          provisioningId: pending.id,
+          providerId: pending.vpsProviderId,
+        },
+        'warn',
+      );
       throw new ConflictException(
         'Criação ainda em resolução para esta instância',
       );
+    }
     const existing = await this.prisma.instance.findFirst({
       where: { productId, instanceName: dto.instanceName },
     });
@@ -195,6 +279,7 @@ export class EvolutionProvisioningService {
         where: { id: existing.vpsProviderId },
       });
       execution.assertActive();
+      execution.trace?.provider(host.id, host.label);
       const remote = normalizeInventory(
         await this.adapters
           .resolve(host.adapterType)
@@ -207,6 +292,29 @@ export class EvolutionProvisioningService {
       execution.assertActive();
       await this.removeConfirmed(existing.id, productId, host.id);
       checked.add(host.id);
+    }
+    // Check the provider that received the failed POST, even if routing has
+    // changed or the allocation inventory is still considered fresh.
+    const guard500 = http500Enabled(this.config, productId);
+    const release = guard500
+      ? await this.http500.lastRelease(this.prisma, productId, dto.instanceName)
+      : undefined;
+    if (release) {
+      const origin = await this.prisma.vpsProvider.findUniqueOrThrow({
+        where: { id: release.vpsProviderId },
+      });
+      execution.trace?.provider(origin.id, origin.label);
+      await this.http500.checkReleasedName(
+        release,
+        origin,
+        dto.instanceName,
+        execution,
+        () =>
+          this.adapters
+            .resolve(origin.adapterType)
+            .fetchInstances(this.context(origin, execution)),
+      );
+      checked.add(origin.id);
     }
     const capacity = product.allocationMode === 'capacity';
     if (!capacity && !product.vpsProviderId)
@@ -251,6 +359,7 @@ export class EvolutionProvisioningService {
       let provider = await this.prisma.vpsProvider.findUnique({
         where: { id: providerId },
       });
+      execution.trace?.provider(providerId, provider?.label);
       if (!provider?.isActive) {
         if (capacity) continue;
         throw new NotFoundException('VpsProvider nao encontrado ou inativo');
@@ -313,6 +422,41 @@ export class EvolutionProvisioningService {
             current.provider.adapterType !== observedProvider.adapterType
           )
             throw this.unavailable();
+          if (guard500) {
+            // A concurrent release must not bypass the live check. Use a
+            // different exception here so capacity routing cannot skip it.
+            const currentRelease = await this.http500.lastRelease(
+              tx,
+              productId,
+              dto.instanceName,
+            );
+            if (
+              currentRelease?.id !== release?.id ||
+              (currentRelease &&
+                !this.http500.sameDestination(
+                  currentRelease,
+                  currentRelease.vpsProviderId === providerId
+                    ? current.provider
+                    : await tx.vpsProvider.findUniqueOrThrow({
+                        where: { id: currentRelease.vpsProviderId },
+                      }),
+                ))
+            ) {
+              execution.trace?.emit(
+                'http500_preflight_refused',
+                {
+                  provisioningId: currentRelease?.id,
+                  reason: 'snapshot_changed',
+                  decision: 'stop',
+                },
+                'warn',
+              );
+              throw new HttpException(
+                'A verificação da criação mudou. Tente novamente.',
+                503,
+              );
+            }
+          }
           if (capacity) {
             const currentCandidates = await tx.productEvolution.findMany({
               where: { productId, acceptingNewInstances: true },
@@ -436,7 +580,7 @@ export class EvolutionProvisioningService {
 
   async markCreating(ticket: ProvisioningTicket, execution: QrRequestContext) {
     return this.prisma.$transaction(async (tx) => {
-      const { provider } = await this.admission(
+      const { provider, product } = await this.admission(
         tx,
         ticket.productId,
         ticket.vpsProviderId,
@@ -457,6 +601,16 @@ export class EvolutionProvisioningService {
           revision: { increment: 1 },
           outcomeEvidence: {
             version: 1,
+            ...(execution.delivery &&
+            provider.adapterType === 'evolution' &&
+            http500Enabled(this.config, ticket.productId)
+              ? {
+                  verifyHttp500: {
+                    target: http500Target(provider),
+                    allocationRevision: product.allocationRevision,
+                  },
+                }
+              : {}),
             create: {
               result: 'unknown',
               code: 'dispatch_started',
@@ -536,7 +690,11 @@ export class EvolutionProvisioningService {
     });
   }
 
-  async noteRecovery(ticket: ProvisioningTicket, code: string) {
+  async noteRecovery(
+    ticket: ProvisioningTicket,
+    code: string,
+    absences?: number,
+  ) {
     return this.prisma.$transaction(async (tx) => {
       await lockProvider(tx, ticket.vpsProviderId);
       const row = await this.owned(tx, ticket);
@@ -547,7 +705,11 @@ export class EvolutionProvisioningService {
         data: {
           outcomeEvidence: {
             ...evidence,
-            recovery: { code, observedAt: new Date().toISOString() },
+            recovery: {
+              code,
+              observedAt: new Date().toISOString(),
+              ...(absences ? { absences } : {}),
+            },
           },
           revision: { increment: 1 },
         },
@@ -656,8 +818,12 @@ export class EvolutionProvisioningService {
       throw new ConflictException('Instância ainda em provisionamento');
   }
 
-  async abandon(ticket: ProvisioningTicket) {
-    await this.prisma.$transaction(async (tx) => {
+  async abandon(
+    ticket: ProvisioningTicket,
+    trace?: CreateTrace,
+    hasDelivery = false,
+  ) {
+    const transition = await this.prisma.$transaction(async (tx) => {
       await lockProvider(tx, ticket.vpsProviderId);
       const row = await tx.instanceProvisioning.findUnique({
         where: { id: ticket.id },
@@ -679,7 +845,7 @@ export class EvolutionProvisioningService {
         (noInstance && evidence.create?.result === 'not_sent');
       const rejected = noInstance && evidence.create?.result === 'rejected';
       const terminal = unsent || rejected;
-      await tx.instanceProvisioning.update({
+      const updated = await tx.instanceProvisioning.update({
         where: { id: row.id },
         data: {
           state: unsent
@@ -714,8 +880,33 @@ export class EvolutionProvisioningService {
           revision: { increment: 1 },
         },
       });
+      if (terminal && hasDelivery)
+        await tx.qrCreateDelivery.deleteMany({
+          where: {
+            provisioningId: row.id,
+            version: 1,
+            state: { in: ['pending', 'abandoned'] },
+          },
+        });
       await advanceOccupancy(tx, row.vpsProviderId);
+      return {
+        fromState: row.state,
+        toState: updated.state,
+        revision: updated.revision,
+        nextCheckAt:
+          updated.leaseExpiresAt instanceof Date
+            ? updated.leaseExpiresAt.toISOString()
+            : undefined,
+        decision: terminal ? 'release' : 'verify',
+        code: evidence.create?.code,
+      };
     });
+    if (transition && (!trace?.quiet || transition.decision === 'release'))
+      trace?.emit(
+        'instance_provisioning_state',
+        transition,
+        transition.decision === 'release' ? 'log' : 'warn',
+      );
   }
 
   async removeConfirmed(

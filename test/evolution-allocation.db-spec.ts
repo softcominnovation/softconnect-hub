@@ -531,6 +531,148 @@ describe('Phase02 — PostgreSQL admission and recovery', () => {
     },
   );
 
+  it.each([false, true])(
+    'releases an opted-in absent HTTP 500 once across database clients (capacity=%s)',
+    async (capacity) => {
+      const host = await provider(1);
+      const p = await product([host], capacity);
+      config.set('QR_CREATE_RESUME_PRODUCT_IDS', p.id);
+      config.set('QR_CREATE_RELEASE_500_PRODUCT_IDS', p.id);
+      adapter.fetchInstances.mockImplementation((ctx) => {
+        if (ctx.execution) ctx.execution.completeInventory = true;
+        return Promise.resolve([]);
+      });
+      const execution = budget();
+      execution.delivery = {
+        windowMs: 30000,
+        requestId: randomUUID(),
+        watchWrite: jest.fn(),
+      };
+      const dto = { instanceName: 'absent-' + p.id, qrcode: true };
+      const { ticket } = await a.provisioning.prepare(p.id, dto, execution);
+      await a.provisioning.markCreating(ticket, execution);
+      await a.provisioning.recordOutcome(ticket, {
+        ...evidence('unknown', 'upstream_unclassified'),
+        status: 500,
+      });
+      await a.provisioning.abandon(ticket);
+      for (let i = 0; i < 3; i++) {
+        await expire(ticket.id);
+        await Promise.all([
+          a.recovery.recover(ticket.id),
+          b.recovery.recover(ticket.id),
+        ]);
+        const row = await db.instanceProvisioning.findUniqueOrThrow({
+          where: { id: ticket.id },
+        });
+        expect(row.state).toBe(i === 2 ? 'released' : 'uncertain');
+        if (i === 2)
+          expect(row).toMatchObject({
+            linkProductId: null,
+            linkVpsProviderId: null,
+            leaseOwner: null,
+            encryptedRequest: null,
+            errorCode: 'http500_absent_released',
+          });
+      }
+      expect(
+        await prisma.qrCreateDelivery.count({
+          where: { provisioningId: ticket.id },
+        }),
+      ).toBe(0);
+      expect(await prisma.instance.count({ where: { productId: p.id } })).toBe(
+        0,
+      );
+      expect(adapter.createInstance).not.toHaveBeenCalled();
+      expect(adapter.deleteInstance).not.toHaveBeenCalled();
+      adapter.fetchInstances.mockImplementationOnce((ctx) => {
+        if (ctx.execution) ctx.execution.completeInventory = true;
+        return Promise.resolve([
+          {
+            instanceName: dto.instanceName,
+            id: randomUUID(),
+            status: 'connecting',
+          },
+        ]);
+      });
+      await expect(reserve(p, dto.instanceName, b)).rejects.toMatchObject({
+        status: 503,
+      });
+      expect(
+        await prisma.instanceProvisioning.count({ where: { productId: p.id } }),
+      ).toBe(1);
+      const next = await reserve(p, dto.instanceName, b);
+      expect(next.ticket.id).not.toBe(ticket.id);
+      await b.provisioning.abandon(next.ticket);
+    },
+  );
+
+  it.each([false, true])(
+    'repairs only the abandoned committed row across database clients (capacity=%s)',
+    async (capacity) => {
+      const host = await provider();
+      const p = await product([host], capacity);
+      const dto = { instanceName: 'qr-lost-write-' + p.id, qrcode: true };
+      const execution = budget();
+      const observed = new Date();
+      const channel = {
+        requestId: randomUUID(),
+        windowMs: 30000,
+        watchWrite: jest.fn(),
+        closedBeforeWrite: () => true,
+        disconnected: true,
+        dispatched: true,
+        abandonWrite: Promise.resolve(observed),
+      };
+      execution.delivery = channel;
+      const { ticket } = await a.provisioning.prepare(p.id, dto, execution);
+      await a.provisioning.markCreating(ticket, execution);
+      const remoteId = randomUUID();
+      const result = {
+        instanceId: remoteId,
+        instanceName: dto.instanceName,
+        status: 'connecting',
+      };
+      await a.provisioning.recordOutcome(ticket, {
+        ...evidence('succeeded', 'remote_success'),
+        remoteId,
+      });
+      const instance = await a.provisioning.recordCreated(ticket, result);
+      await a.provisioning.finish(ticket, { ...result, hubId: instance.id });
+      const row = {
+        ...ticket,
+        instanceId: instance.id,
+        providerInstanceId: remoteId,
+      };
+      const where = { provisioningId: ticket.id };
+      const original = await prisma.qrCreateDelivery.findUniqueOrThrow({
+        where,
+      });
+      await a.provisioning.resumption.originalWrite(row, channel);
+      expect(
+        await replica.qrCreateDelivery.findUniqueOrThrow({ where }),
+      ).toMatchObject({
+        state: 'abandoned',
+        abandonedAt: observed,
+        expiresAt: original.expiresAt,
+        encryptedResult: original.encryptedResult,
+      });
+      await replica.qrCreateDelivery.update({
+        where,
+        data: { state: 'writing' },
+      });
+      await a.provisioning.resumption.originalWrite(row, channel);
+      expect(
+        (await replica.qrCreateDelivery.findUniqueOrThrow({ where })).state,
+      ).toBe('writing');
+      expect(channel.watchWrite).not.toHaveBeenCalled();
+      expect(await prisma.instance.count({ where: { productId: p.id } })).toBe(
+        1,
+      );
+      expect(adapter.createInstance).not.toHaveBeenCalled();
+    },
+  );
+
   it('does not lose a cleanup cause during abandon', async () => {
     const host = await provider();
     const p = await product([host]);

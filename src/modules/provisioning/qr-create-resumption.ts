@@ -1,4 +1,4 @@
-import { BadGatewayException, ConflictException, Logger } from '@nestjs/common';
+import { BadGatewayException, ConflictException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type {
   InstanceProvisioning,
@@ -12,6 +12,11 @@ import type {
   QrCreateChannel,
   QrRequestContext,
 } from '../../common/qr-request-context';
+import {
+  eligibleHttp500,
+  http500Enabled,
+  markedHttp500,
+} from './http500-release';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AdapterResolverService } from '../../providers/adapter-resolver.service';
 import type {
@@ -59,8 +64,6 @@ type Candidate = Pick<
 type Snapshot = { result: CreateResult; providerRevision: number };
 
 export class QrCreateResumption {
-  private readonly logger = new Logger(QrCreateResumption.name);
-
   constructor(
     private readonly db: PrismaService,
     private readonly adapters: AdapterResolverService,
@@ -72,31 +75,81 @@ export class QrCreateResumption {
   }
 
   private report(event: string, row: Candidate, channel: QrCreateChannel) {
-    this.logger.log(
-      JSON.stringify({
-        event,
-        requestId: channel.requestId,
-        provisioningId: row.id,
-        productId: row.productId,
-        providerId: row.vpsProviderId,
-      }),
+    channel.trace?.emit(
+      event,
+      { provisioningId: row.id },
+      event.endsWith('ambiguous') || event === 'qr_create_abandoned'
+        ? 'warn'
+        : 'log',
     );
   }
 
-  private failed(id: string) {
-    this.logger.error('event=qr_delivery_record_failed provisioningId=' + id);
+  private failed(row: Candidate, channel: QrCreateChannel) {
+    channel.trace?.emit(
+      'qr_delivery_record_failed',
+      { provisioningId: row.id },
+      'error',
+    );
   }
 
   observe(row: Candidate, channel: QrCreateChannel) {
     channel.onAbandon = () => {
       this.report('qr_create_abandoned', row, channel);
-      void this.db.qrCreateDelivery
+      const abandonedAt = new Date();
+      channel.abandonWrite = this.db.qrCreateDelivery
         .updateMany({
           where: { provisioningId: row.id, state: 'pending' },
-          data: { state: 'abandoned', abandonedAt: new Date() },
+          data: { state: 'abandoned', abandonedAt },
         })
-        .catch(() => this.failed(row.id));
+        .then(() => undefined)
+        .catch(() => {
+          this.failed(row, channel);
+          return abandonedAt;
+        });
     };
+  }
+
+  private async repairAbandonment(row: Candidate, channel: QrCreateChannel) {
+    const abandonedAt = await channel.abandonWrite;
+    if (
+      !abandonedAt ||
+      !channel.dispatched ||
+      !channel.disconnected ||
+      !row.instanceId ||
+      !row.providerInstanceId ||
+      !channel.closedBeforeWrite?.()
+    )
+      return;
+    channel.trace?.emit('qr_abandon_repair_started');
+    try {
+      const { count } = await this.db.qrCreateDelivery.updateMany({
+        where: {
+          provisioningId: row.id,
+          version: 1,
+          state: 'pending',
+          abandonedAt: null,
+          deliveredAt: null,
+          encryptedResult: { not: null },
+          expiresAt: { gt: new Date() },
+          provisioning: {
+            state: 'committed',
+            productId: row.productId,
+            vpsProviderId: row.vpsProviderId,
+            instanceId: row.instanceId,
+            providerInstanceId: row.providerInstanceId,
+            instanceName: row.instanceName,
+          },
+        },
+        data: { state: 'abandoned', abandonedAt },
+      });
+      channel.trace?.emit(
+        'qr_abandon_repair_finished',
+        { count, decision: count ? 'restored' : 'unchanged' },
+        count ? 'log' : 'warn',
+      );
+    } catch {
+      channel.trace?.emit('qr_abandon_repair_failed', {}, 'error');
+    }
   }
 
   async publish(
@@ -124,12 +177,21 @@ export class QrCreateResumption {
     });
   }
 
-  private watch(row: Candidate, channel: QrCreateChannel, replay: boolean) {
+  private watch(
+    row: Candidate,
+    channel: QrCreateChannel,
+    replay: boolean,
+    encryptedResult?: string,
+  ) {
     channel.watchWrite((sent) => {
       const state = sent ? 'delivered' : 'ambiguous';
       void this.db.qrCreateDelivery
         .updateMany({
-          where: { provisioningId: row.id, state: 'writing' },
+          where: {
+            provisioningId: row.id,
+            state: 'writing',
+            ...(encryptedResult ? { encryptedResult } : {}),
+          },
           data: {
             state,
             deliveredAt: sent ? new Date() : null,
@@ -144,13 +206,14 @@ export class QrCreateResumption {
               channel,
             );
         })
-        .catch(() => this.failed(row.id));
+        .catch(() => this.failed(row, channel));
     });
   }
 
   async originalWrite(row: Candidate, channel: QrCreateChannel) {
     if (channel.disconnected) {
       this.report('qr_create_completed_after_disconnect', row, channel);
+      await this.repairAbandonment(row, channel);
       return;
     }
     const { count } = await this.db.qrCreateDelivery.updateMany({
@@ -165,6 +228,7 @@ export class QrCreateResumption {
       });
       return;
     }
+    channel.trace?.emit('qr_create_writing', { deliveryState: 'writing' });
     this.watch(row, channel, false);
   }
 
@@ -182,7 +246,9 @@ export class QrCreateResumption {
     const channel = execution.delivery;
     if (!channel || dto.qrcode !== true || !dto.instanceName) return;
     execution.assertActive();
+    const started = performance.now();
     const hash = qrRequestHash(dto, this.key);
+    const check500 = http500Enabled(this.config, productId);
     let admitted = false;
     let attemptId: string | undefined;
     const graceUntil = performance.now() + 250;
@@ -202,11 +268,15 @@ export class QrCreateResumption {
           state: true,
           requestHash: true,
           qrDelivery: true,
+          errorCode: true,
+          outcomeEvidence: check500,
           product: { select: { isActive: true } },
         },
       });
       execution.assertActive();
       const delivery = row?.qrDelivery;
+      // A completed HTTP 500 has no QR to await. Let admission check the same intent.
+      if (row && check500 && eligibleHttp500(row)) return;
       if (
         row &&
         row.id === attemptId &&
@@ -223,19 +293,65 @@ export class QrCreateResumption {
         (attemptId && attemptId !== row.id) ||
         !['creating', 'uncertain', 'committed'].includes(row.state)
       ) {
+        if (row)
+          channel.trace?.emit(
+            'qr_resume_refused',
+            {
+              provisioningId: row.id,
+              deliveryState: delivery?.state,
+              reason: !row.product.isActive
+                ? 'inactive'
+                : row.requestHash !== hash
+                  ? 'different_intent'
+                  : !delivery || delivery.version !== 1
+                    ? 'no_delivery'
+                    : delivery.expiresAt.getTime() <= Date.now()
+                      ? 'expired'
+                      : attemptId && attemptId !== row.id
+                        ? 'attempt_changed'
+                        : 'ineligible_state',
+            },
+            'warn',
+          );
         if (admitted) this.conflict();
         return;
       }
       attemptId = row.id;
-      if (delivery.state === 'pending') {
+      // A completed 500 cannot have delivered a successful QR. Reconciliation
+      // must have committed the exact local and remote IDs before a replay.
+      const recovered500 =
+        check500 &&
+        row.state === 'committed' &&
+        !!row.instanceId &&
+        !!row.providerInstanceId &&
+        !!delivery.encryptedResult &&
+        markedHttp500(row.outcomeEvidence);
+      const pending500 =
+        recovered500 &&
+        delivery.state === 'pending' &&
+        !delivery.deliveredAt &&
+        !delivery.abandonedAt;
+      if (delivery.state === 'pending' && !pending500) {
         const remainingGrace = graceUntil - performance.now();
-        if (remainingGrace <= 0) return;
+        if (remainingGrace <= 0) {
+          channel.trace?.emit(
+            'qr_resume_refused',
+            { provisioningId: row.id, reason: 'abandonment_not_observed' },
+            'warn',
+          );
+          return;
+        }
         interval = Math.min(interval, remainingGrace);
       } else if (
-        delivery.abandonedAt &&
-        ['abandoned', 'refreshing'].includes(delivery.state)
+        pending500 ||
+        (!!delivery.abandonedAt &&
+          ['abandoned', 'refreshing'].includes(delivery.state)) ||
+        (recovered500 && delivery.state === 'refreshing')
       ) {
-        if (!admitted) this.report('qr_create_joined', row, channel);
+        if (!admitted) {
+          channel.trace?.bind(row);
+          this.report('qr_create_joined', row, channel);
+        }
         admitted = true;
         if (row.state !== 'committed') {
           const remaining =
@@ -246,18 +362,27 @@ export class QrCreateResumption {
           }
           interval = Math.min(interval, remaining);
         }
-        if (row.state === 'committed' && delivery.state === 'abandoned') {
+        if (
+          row.state === 'committed' &&
+          (delivery.state === 'abandoned' || pending500)
+        ) {
           const result = await this.readCurrentQr(
             row,
             delivery,
             execution,
             channel,
           );
-          if (result) return result;
+          if (result) {
+            channel.trace?.emit('qr_resume_ready', {
+              waitMs: Math.round(performance.now() - started),
+              source: 'reader',
+            });
+            return result;
+          }
         }
       } else if (
         admitted &&
-        delivery.abandonedAt &&
+        (delivery.abandonedAt || recovered500) &&
         delivery.state === 'delivered' &&
         delivery.encryptedResult
       ) {
@@ -265,8 +390,21 @@ export class QrCreateResumption {
         await this.checkSession(row, delivery, execution, providerRevision);
         if (!result.qrcode || delivery.expiresAt.getTime() <= Date.now())
           this.conflict();
+        channel.trace?.emit('qr_resume_ready', {
+          waitMs: Math.round(performance.now() - started),
+          source: 'shared',
+        });
         return result;
       } else if (!admitted || delivery.state !== 'writing') {
+        channel.trace?.emit(
+          'qr_resume_refused',
+          {
+            provisioningId: row.id,
+            deliveryState: delivery.state,
+            reason: 'delivery_state',
+          },
+          'warn',
+        );
         if (admitted) this.conflict();
         return;
       }
@@ -323,6 +461,8 @@ export class QrCreateResumption {
       provider.id !== row.vpsProviderId
     )
       this.conflict();
+    execution.trace?.provider(provider.id, provider.label);
+    execution.trace?.instance(instance.id, row.providerInstanceId);
     execution.providerId = provider.id;
     execution.instanceId = instance.id;
     execution.assertActive();
@@ -342,8 +482,24 @@ export class QrCreateResumption {
         remote.status,
       ) ||
       delivery.expiresAt.getTime() <= Date.now()
-    )
+    ) {
+      execution.trace?.emit(
+        'qr_session_checked',
+        {
+          decision: 'refused',
+          reason:
+            delivery.expiresAt.getTime() <= Date.now()
+              ? 'expired'
+              : remote.instanceName !== row.instanceName ||
+                  (remote.id ?? remote.instanceId) !== row.providerInstanceId
+                ? 'identity_changed'
+                : 'session_state',
+        },
+        'warn',
+      );
       this.conflict();
+    }
+    execution.trace?.emit('qr_session_checked', { decision: 'accepted' });
     return { adapter, ctx };
   }
 
@@ -354,15 +510,25 @@ export class QrCreateResumption {
     channel: QrCreateChannel,
   ) {
     const snapshot = this.decode(row, delivery);
+    const initialState = delivery.state;
+    if (initialState !== 'pending' && initialState !== 'abandoned')
+      this.conflict();
     const claimed = await this.db.qrCreateDelivery.updateMany({
       where: {
         provisioningId: row.id,
-        state: 'abandoned',
-        expiresAt: { gt: new Date() },
+        version: 1,
+        state: initialState,
+        encryptedResult: delivery.encryptedResult,
+        deliveredAt: null,
+        expiresAt: { gt: new Date(), equals: delivery.expiresAt },
       },
       data: { state: 'refreshing' },
     });
     if (!claimed.count) return;
+    channel.trace?.emit('qr_reader_claimed', {
+      deliveryState: 'refreshing',
+      source: initialState === 'pending' ? 'recovered_http500' : 'abandoned',
+    });
     let writing = false;
     try {
       const { adapter, ctx } = await this.checkSession(
@@ -387,34 +553,84 @@ export class QrCreateResumption {
         ...snapshot.result,
         qrcode: { base64, code },
       };
+      const expiresAt = new Date(
+        Math.min(delivery.expiresAt.getTime(), Date.now() + 2000),
+      );
+      const encryptedResult = encryptAES256GCM(
+        JSON.stringify({ ...snapshot, result }),
+        this.key,
+      );
+      const provisioning = {
+        state: 'committed',
+        instanceId: row.instanceId,
+        providerInstanceId: row.providerInstanceId,
+        productId: row.productId,
+        vpsProviderId: row.vpsProviderId,
+      };
       const updated = await this.db.qrCreateDelivery.updateMany({
         where: {
           provisioningId: row.id,
+          version: 1,
           state: 'refreshing',
-          expiresAt: { gt: new Date() },
-          provisioning: { state: 'committed', instanceId: row.instanceId },
+          encryptedResult: delivery.encryptedResult,
+          expiresAt: { gt: new Date(), equals: delivery.expiresAt },
+          provisioning,
         },
-        data: {
-          state: 'writing',
-          expiresAt: new Date(
-            Math.min(delivery.expiresAt.getTime(), Date.now() + 2000),
-          ),
-          encryptedResult: encryptAES256GCM(
-            JSON.stringify({ ...snapshot, result }),
-            this.key,
-          ),
-        },
+        data: { state: 'writing', expiresAt, encryptedResult },
       });
       if (!updated.count) this.conflict();
       writing = true;
-      this.watch(row, channel, true);
+      if (
+        execution.reason === 'client_disconnected' &&
+        channel.closedBeforeWrite?.() &&
+        !snapshot.result.qrcode
+      ) {
+        // No callback was armed and no response left the reader. Only undo our own write.
+        try {
+          const { count } = await this.db.qrCreateDelivery.updateMany({
+            where: {
+              provisioningId: row.id,
+              version: 1,
+              state: 'writing',
+              encryptedResult,
+              deliveredAt: null,
+              abandonedAt: delivery.abandonedAt,
+              expiresAt: { equals: expiresAt, gt: new Date() },
+              provisioning,
+            },
+            data: {
+              state: initialState,
+              encryptedResult: delivery.encryptedResult,
+              expiresAt: delivery.expiresAt,
+            },
+          });
+          channel.trace?.emit(
+            'qr_replay_interrupted_before_write',
+            { count, decision: count ? 'restored' : 'unchanged' },
+            'warn',
+          );
+        } catch {
+          this.failed(row, channel);
+        }
+        execution.assertActive();
+      }
+      channel.trace?.emit('qr_create_replay_writing', {
+        deliveryState: 'writing',
+      });
+      this.watch(row, channel, true, encryptedResult);
       execution.assertActive();
       return result;
     } finally {
       if (!writing)
         await this.db.qrCreateDelivery.updateMany({
-          where: { provisioningId: row.id, state: 'refreshing' },
-          data: { state: 'abandoned' },
+          where: {
+            provisioningId: row.id,
+            state: 'refreshing',
+            version: 1,
+            encryptedResult: delivery.encryptedResult,
+            expiresAt: { equals: delivery.expiresAt },
+          },
+          data: { state: initialState },
         });
     }
   }

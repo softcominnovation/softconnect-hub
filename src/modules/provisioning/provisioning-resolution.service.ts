@@ -1,7 +1,7 @@
+import { CreateTrace } from '../../common/create-trace';
 import {
   ConflictException,
   Injectable,
-  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -15,6 +15,7 @@ import { canonicalEvolutionEndpoint } from '../../prisma/evolution-identity';
 import { AdapterResolverService } from '../../providers/adapter-resolver.service';
 import {
   advanceOccupancy,
+  assertNoLocalConflict,
   lockProduct,
   lockProvider,
   OPEN_PROVISIONING_STATES,
@@ -36,7 +37,6 @@ export interface ResolutionInput {
 
 @Injectable()
 export class ProvisioningResolutionService {
-  private readonly logger = new Logger(ProvisioningResolutionService.name);
   constructor(
     private readonly prisma: PrismaService,
     private readonly provisioning: EvolutionProvisioningService,
@@ -46,6 +46,10 @@ export class ProvisioningResolutionService {
   ) {}
 
   private view(row: InstanceProvisioning) {
+    const evidence = readEvidence(row.outcomeEvidence);
+    // Keep the recovery fingerprint and counters internal to the Hub.
+    delete evidence.verifyHttp500;
+    if (evidence.recovery) delete evidence.recovery.absences;
     return {
       id: row.id,
       productId: row.productId,
@@ -59,7 +63,7 @@ export class ProvisioningResolutionService {
       updatedAt: row.updatedAt,
       leaseExpiresAt: row.leaseExpiresAt,
       errorCode: row.errorCode,
-      evidence: readEvidence(row.outcomeEvidence),
+      evidence,
       actions: OPEN_PROVISIONING_STATES.includes(row.state)
         ? [
             'reconcile',
@@ -94,50 +98,6 @@ export class ProvisioningResolutionService {
       items: rows.slice(0, query.limit).map((row) => this.view(row)),
       nextCursor: rows.length > query.limit ? rows[query.limit - 1].id : null,
     };
-  }
-
-  private async noLocalConflict(
-    tx: Prisma.TransactionClient,
-    row: InstanceProvisioning,
-    observedId?: string,
-  ) {
-    const remoteId = observedId ?? this.recordedId(row);
-    const identities = [
-      { productId: row.productId, instanceName: row.instanceName },
-      { vpsProviderId: row.vpsProviderId, instanceName: row.instanceName },
-      ...(remoteId
-        ? [{ vpsProviderId: row.vpsProviderId, providerInstanceId: remoteId }]
-        : []),
-    ];
-    if (
-      row.instanceId ||
-      (await tx.instance.findFirst({
-        where: {
-          OR: identities,
-        },
-      })) ||
-      (await tx.instanceProvisioning.findFirst({
-        where: {
-          id: { not: row.id },
-          state: { in: OPEN_PROVISIONING_STATES },
-          OR: [
-            ...identities,
-            ...(remoteId
-              ? ['create', 'deletion'].map((key) => ({
-                  vpsProviderId: row.vpsProviderId,
-                  outcomeEvidence: {
-                    path: [key, 'remoteId'],
-                    equals: remoteId,
-                  },
-                }))
-              : []),
-          ],
-        },
-      }))
-    )
-      throw new ConflictException(
-        'Há identidade ou operação associada; reconcilie a instância',
-      );
   }
 
   private recordedId(row: InstanceProvisioning) {
@@ -199,7 +159,25 @@ export class ProvisioningResolutionService {
       throw new ConflictException(
         'Esta pendência não admite liberação manual.',
       );
-    const remote = await this.observe(row, row.vpsProvider, this.budget());
+    const execution = this.budget();
+    const trace = (execution.trace = new CreateTrace('admin'));
+    trace.bind(row);
+    trace.provider(row.vpsProviderId, row.vpsProvider.label);
+    trace.emit('provisioning_inspection_started');
+    const remote = await this.observe(row, row.vpsProvider, execution).catch(
+      (error: unknown) => {
+        trace.emit(
+          'provisioning_inspection_failed',
+          { remotePresence: 'indeterminate' },
+          'error',
+        );
+        throw error;
+      },
+    );
+    trace.emit('provisioning_inspected', {
+      remotePresence: remote ? 'present' : 'absent',
+      revision: row.revision,
+    });
     return {
       revision: row.revision,
       providerRevision: row.vpsProvider.configurationRevision,
@@ -233,7 +211,7 @@ export class ProvisioningResolutionService {
       throw new ConflictException(
         'Estado alterado durante consulta; repita a verificação',
       );
-    await this.noLocalConflict(tx, row, remoteId);
+    await assertNoLocalConflict(tx, row, remoteId);
     execution.assertActive();
     return row;
   }
@@ -250,6 +228,46 @@ export class ProvisioningResolutionService {
     if (!candidate)
       throw new NotFoundException('Provisionamento não encontrado');
     const execution = this.budget();
+    const trace = (execution.trace = new CreateTrace('admin'));
+    trace.bind(candidate);
+    trace.emit('provisioning_resolution_requested', {
+      action: input.action,
+      revision: input.expectedRevision,
+    });
+    try {
+      return await this.resolveAttempt(
+        id,
+        input,
+        actor,
+        candidate,
+        execution,
+        trace,
+      );
+    } catch (error) {
+      trace.emit(
+        'provisioning_resolution_failed',
+        {
+          action: input.action,
+          reason:
+            error instanceof ConflictException
+              ? 'conflict'
+              : 'resolution_error',
+        },
+        error instanceof ConflictException ? 'warn' : 'error',
+      );
+      throw error;
+    }
+  }
+
+  private async resolveAttempt(
+    id: string,
+    input: ResolutionInput,
+    actor: string,
+    candidate: InstanceProvisioning,
+    execution: QrRequestContext,
+    trace: CreateTrace,
+  ) {
+    const providerId = candidate.vpsProviderId;
     const claimed = await this.prisma.$transaction(async (tx) => {
       await lockProduct(tx, candidate.productId);
       const provider = await lockProvider(tx, providerId);
@@ -311,7 +329,7 @@ export class ProvisioningResolutionService {
           throw new ConflictException(
             'Nome ou provedor diferente do confirmado. Consulte a sessão novamente.',
           );
-        await this.noLocalConflict(
+        await assertNoLocalConflict(
           tx,
           row,
           input.action === 'delete_remote' ? input.expectedRemoteId : undefined,
@@ -346,11 +364,18 @@ export class ProvisioningResolutionService {
     });
     let { ticket } = claimed;
     const { provider } = claimed;
+    trace.provider(provider.id, provider.label);
+    trace.emit('provisioning_resolution_claimed', {
+      revision: ticket.revision,
+    });
     try {
       if (input.action === 'reconcile') {
         await this.recovery.recover(id, ticket, execution);
       } else {
         let remote = await this.observe(ticket, provider, execution);
+        trace.emit('provisioning_inspected', {
+          remotePresence: remote ? 'present' : 'absent',
+        });
         if (input.action === 'delete_remote') {
           const remoteId = input.expectedRemoteId;
           if (!remoteId || remote?.providerInstanceId !== remoteId)
@@ -456,14 +481,15 @@ export class ProvisioningResolutionService {
           await advanceOccupancy(tx, providerId);
         });
       }
-      this.logger.log(
-        `event=provisioning_resolution provisioningId=${id} action=${input.action}`,
-      );
-      return this.view(
-        await this.prisma.instanceProvisioning.findUniqueOrThrow({
-          where: { id },
-        }),
-      );
+      const result = await this.prisma.instanceProvisioning.findUniqueOrThrow({
+        where: { id },
+      });
+      trace.emit('provisioning_resolution', {
+        action: input.action,
+        toState: result.state,
+        revision: result.revision,
+      });
+      return this.view(result);
     } finally {
       // Do not destroy uncertainty evidence on failed administrative queries.
       await this.prisma.instanceProvisioning.updateMany({

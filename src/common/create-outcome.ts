@@ -20,6 +20,13 @@ export type CreateOutcome = z.infer<typeof outcomeSchema>;
 export const evidenceSchema = z.object({
   version: z.literal(1),
   create: outcomeSchema.optional(),
+  // Written only at dispatch of opted-in QR requests. Older tickets have no authority to auto-release.
+  verifyHttp500: z
+    .object({
+      target: z.string().length(64),
+      allocationRevision: z.number().int(),
+    })
+    .optional(),
   deletion: z
     .object({
       remoteId: z.string().min(1).max(256),
@@ -32,7 +39,11 @@ export const evidenceSchema = z.object({
     })
     .optional(),
   recovery: z
-    .object({ code: z.string().max(100), observedAt: z.string().datetime() })
+    .object({
+      code: z.string().max(100),
+      observedAt: z.string().datetime(),
+      absences: z.number().int().min(1).max(4).optional(),
+    })
     .optional(),
   resolution: z
     .object({

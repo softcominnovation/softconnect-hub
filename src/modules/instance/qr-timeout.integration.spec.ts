@@ -1,3 +1,4 @@
+import { readEvidence } from '../../common/create-outcome';
 import { EvolutionMediaService } from '../../adapters/evolution/evolution.media';
 import { EvolutionProvisioningService } from '../provisioning/evolution-provisioning.service';
 import { EvolutionRecoveryService } from '../provisioning/evolution-recovery.service';
@@ -74,7 +75,9 @@ describe('QR timeout — local HTTP integration', () => {
   let stalledPaths: Set<string>;
   let peer: NestFastifyApplication | undefined;
   let observePath: string | undefined;
-  let session: { id: string; instanceName: string; status: string } | undefined;
+  let session:
+    | { id: string; instanceName: string; status: string; token?: string }
+    | undefined;
   let latestQr: Record<string, unknown>;
   let legacyTimeoutMs = 100;
   let prisma: {
@@ -320,6 +323,7 @@ describe('QR timeout — local HTTP integration', () => {
           ...product,
           id: product.productId,
           allocationMode: 'legacy',
+          allocationRevision: 1,
         }),
       },
       productEvolution: { createMany: jest.fn() },
@@ -364,6 +368,7 @@ describe('QR timeout — local HTTP integration', () => {
                 findUnique: jest.fn().mockResolvedValue({
                   id: product.vpsProviderId,
                   configurationRevision: 1,
+                  occupancyRevision: 1,
                   providerUrl,
                   providerApiKey: 'fixture-encrypted',
                   adapterType: 'evolution',
@@ -588,6 +593,133 @@ describe('QR timeout — local HTTP integration', () => {
       expect((await send()).statusCode).toBe(201);
       singleCreate();
     });
+    it.each([false, true])(
+      'repairs a failed abandonment write even when failure follows commit (%s)',
+      async (late) => {
+        await setup();
+        let reject!: (e: Error) => void;
+        const pending = new Promise<never>((_, fail) => {
+          reject = fail;
+        });
+        const updates = db.qrCreateDelivery.updateMany as jest.Mock;
+        updates.mockImplementationOnce(() => pending);
+        await interrupt();
+        if (late)
+          await until(async () => (await ticket()).state === 'committed');
+        reject(new Error('temporary failure'));
+        await until(async () => (await delivery()).state === 'abandoned');
+        const result = await send();
+        expect(result.statusCode).toBe(201);
+        expect(result.json()).toMatchObject({
+          qrcode: latestQr,
+          hubId: 'hub-created',
+        });
+        expect((await send()).statusCode).toBe(409);
+        const marks = (
+          updates.mock.calls as [
+            { data: { state?: string; abandonedAt?: Date } },
+          ][]
+        ).filter(([x]) => x.data.state === 'abandoned');
+        expect(marks).toHaveLength(2);
+        expect(marks[0][0].data.abandonedAt).toEqual(
+          marks[1][0].data.abandonedAt,
+        );
+        singleCreate();
+      },
+    );
+    it('keeps the confirmed binding when both attempts to record abandonment fail', async () => {
+      await setup();
+      const updates = db.qrCreateDelivery.updateMany as jest.Mock;
+      const write = updates.getMockImplementation() as (
+        args: unknown,
+      ) => Promise<unknown>;
+      let attempts = 0;
+      updates.mockImplementation((args: { data: { state?: string } }) => {
+        if (args.data.state === 'abandoned') {
+          attempts++;
+          return Promise.reject(new Error('write unavailable'));
+        }
+        return write(args);
+      });
+      await interrupt();
+      await until(async () => (await ticket()).state === 'committed');
+      expect((await send()).statusCode).toBe(409);
+      expect(attempts).toBe(2);
+      expect((await delivery()).state).toBe('pending');
+      singleCreate();
+    });
+    it.each(['closed', 'changed', 'expired', 'sent'])(
+      'fences a pre-write disconnect on the second socket (%s)',
+      async (mode) => {
+        await setup();
+        await interrupt();
+        await until(async () => (await ticket()).state === 'committed');
+        const original = await delivery();
+        const updates = db.qrCreateDelivery.updateMany as jest.Mock;
+        const write = updates.getMockImplementation() as (
+          args: unknown,
+        ) => Promise<unknown>;
+        let signal!: () => void;
+        const writing = new Promise<void>((resolve) => {
+          signal = resolve;
+        });
+        let release!: () => void;
+        const wait = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        updates
+          .mockImplementationOnce(write)
+          .mockImplementationOnce(async (args: unknown) => {
+            const result = await write(args);
+            signal();
+            await wait;
+            return result;
+          });
+        const caller = httpRequest((await second.getUrl()) + url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+        });
+        caller.on('error', () => undefined);
+        caller.end(JSON.stringify(retry));
+        await writing;
+        caller.destroy();
+        await until(() =>
+          Promise.resolve(
+            (audit.mock.calls as [{ statusCode: number }][]).filter(
+              ([x]) => x.statusCode === 499,
+            ).length === 2,
+          ),
+        );
+        if (mode !== 'closed')
+          await write({
+            where: { provisioningId: original.provisioningId },
+            data:
+              mode === 'expired'
+                ? { expiresAt: new Date(0) }
+                : mode === 'sent'
+                  ? { state: 'delivered' }
+                  : { encryptedResult: 'different-reader' },
+          });
+        release();
+        await until(() => Promise.resolve(updates.mock.calls.length >= 5));
+        if (mode === 'closed') {
+          const restored = await delivery();
+          expect(restored).toEqual(original);
+          latestQr = { code: 'new-current-code' };
+          expect((await send()).json()).toMatchObject({
+            qrcode: latestQr,
+            hubId: 'hub-created',
+          });
+          expect(calls.filter((x) => x.includes('/connect/'))).toHaveLength(2);
+        } else {
+          expect((await delivery()).state).toBe(
+            mode === 'sent' ? 'delivered' : 'writing',
+          );
+          expect((await send()).statusCode).toBe(409);
+        }
+        singleCreate();
+      },
+    );
     it('keeps a confirmed instance when the caller never retries and resumption is disabled', async () => {
       await setup();
       await interrupt();
@@ -824,6 +956,700 @@ describe('QR timeout — local HTTP integration', () => {
       ).toHaveLength(1);
       singleCreate();
     });
+    const records = (...loggers: jest.SpyInstance[]) =>
+      loggers.flatMap((logger) =>
+        (logger.mock.calls as unknown[][])
+          .map(([entry]) => String(entry))
+          .filter((line) => line.includes('"scope":"instance_create"'))
+          .map((line) => JSON.parse(line) as Record<string, unknown>),
+      );
+    it('traces abandonment and delivery on a different connection without exposing QR, token or name', async () => {
+      await setup();
+      await interrupt();
+      expect((await send()).statusCode).toBe(201);
+      await until(async () => (await delivery()).state === 'delivered');
+      const events = records(terminalLog, warningLog);
+      const first = events.find((e) => e.event === 'qr_create_abandoned');
+      const last = events.find((e) => e.event === 'qr_create_replay_delivered');
+      expect(first).toMatchObject({
+        provisioningId: 'intent-fixture',
+        level: 'WARN',
+      });
+      expect(last).toMatchObject({
+        provisioningId: 'intent-fixture',
+        level: 'INFO',
+      });
+      expect(first?.traceId).not.toBe(last?.traceId);
+      expect(events).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            event: 'qr_request_finished',
+            statusCode: 499,
+            traceId: first?.traceId,
+            provisioningId: 'intent-fixture',
+          }),
+          expect.objectContaining({
+            event: 'qr_request_finished',
+            statusCode: 201,
+            traceId: last?.traceId,
+            provisioningId: 'intent-fixture',
+          }),
+          expect.objectContaining({
+            event: 'provider_call_finished',
+            operation: 'create',
+            traceId: first?.traceId,
+            clientDisconnected: true,
+          }),
+        ]),
+      );
+      expect(JSON.stringify(events)).not.toMatch(
+        /fixture-token|current-qr|current-code|old-qr|fixture-key|instanceName/,
+      );
+      singleCreate();
+    });
+    describe('opt-in HTTP 500 verification', () => {
+      const inventory = '/instance/fetchInstances';
+      async function fail(status = 500, mode = 'legacy-unlimited') {
+        await setup();
+        await freshInventory(mode);
+        values.QR_CREATE_RELEASE_500_PRODUCT_IDS =
+          'other, ' + product.productId;
+        values.EVOLUTION_RECOVERY_TIMEOUT_MS = 4000;
+        values.EVOLUTION_RECOVERY_INTERVAL_MS = 15000;
+        jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => undefined);
+        session = undefined;
+        delays[create] = 0;
+        const success = responseBody;
+        responseBody = { status, error: 'original provider error' };
+        responseStatuses[create] = status;
+        const result = await send();
+        expect(result.statusCode).toBe(status);
+        expect(result.json()).toEqual(responseBody);
+        expect((await ticket()).state).toBe('uncertain');
+        responseBody = success;
+        responseStatuses[create] = 201;
+      }
+      const recover = async () => {
+        const service = new EvolutionRecoveryService(
+          db,
+          second.get(EvolutionProvisioningService),
+          second.get(EvolutionInventoryService),
+          second.get(AdapterResolverService),
+          second.get(ConfigService),
+        );
+        await db.instanceProvisioning.update({
+          where: { id: 'intent-fixture' },
+          data: { leaseExpiresAt: new Date(0) },
+        });
+        await service.recover('intent-fixture');
+      };
+      const afterDeadline = async () => {
+        const row = await ticket();
+        const evidence = readEvidence(row.outcomeEvidence);
+        await db.instanceProvisioning.update({
+          where: { id: row.id },
+          data: {
+            outcomeEvidence: {
+              ...evidence,
+              create: {
+                ...evidence.create!,
+                deadlineAt: new Date(0).toISOString(),
+              },
+            },
+          },
+        });
+      };
+      const absenceCount = async () =>
+        readEvidence((await ticket()).outcomeEvidence).recovery?.absences;
+      async function simulateReconciliation(disconnect = false) {
+        await setup();
+        values.QR_CREATE_RELEASE_500_PRODUCT_IDS = product.productId;
+        values.EVOLUTION_RECOVERY_TIMEOUT_MS = 4000;
+        values.EVOLUTION_RECOVERY_INTERVAL_MS = 15000;
+        jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => undefined);
+        session = undefined;
+        responseStatuses[create] = 500;
+        responseBody = { status: 500, error: 'provider error' };
+        const request = { ...retry, token: undefined };
+        if (disconnect) {
+          const caller = httpRequest(hubUrl + url, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+          });
+          caller.on('error', () => undefined);
+          caller.end(JSON.stringify(request));
+          await started;
+          caller.destroy();
+          await until(async () => (await ticket()).state === 'uncertain');
+        } else {
+          const result = await send(request);
+          expect(result.statusCode).toBe(500);
+          expect(result.json()).toEqual(responseBody);
+        }
+        const { token } = JSON.parse(requestBodies[create]) as {
+          token: string;
+        };
+        session = {
+          id: 'remote-created',
+          instanceName: name,
+          status: 'connecting',
+          token,
+        };
+        if (!disconnect) expect((await send(request)).statusCode).toBe(503);
+        await recover();
+        expect((await ticket()).state).toBe('committed');
+        expect((await delivery()).state).toBe(
+          disconnect ? 'abandoned' : 'pending',
+        );
+        return request;
+      }
+      it.each([true, false])(
+        'replays a confirmed 500 recovery without a new POST or a fabricated disconnect (disconnect=%s)',
+        async (disconnect) => {
+          const request = await simulateReconciliation(disconnect);
+          const result = await send(request);
+          expect(result.statusCode).toBe(201);
+          expect(result.json()).toMatchObject({
+            hubId: 'hub-created',
+            instanceId: 'remote-created',
+            qrcode: latestQr,
+          });
+          await until(async () => (await delivery()).state === 'delivered');
+          expect(!!(await delivery()).abandonedAt).toBe(disconnect);
+          expect((await send(request)).statusCode).toBe(409);
+          singleCreate();
+        },
+      );
+      it('restores a pending 500 delivery after QR lookup fails and shares a single reader across replicas', async () => {
+        const request = await simulateReconciliation();
+        const connect = '/instance/connect/' + name;
+        responseStatuses[connect] = 503;
+        expect((await send(request)).statusCode).toBe(503);
+        expect((await delivery()).state).toBe('pending');
+        responseStatuses[connect] = 200;
+        delays[connect] = 180;
+        const responses = await Promise.all([
+          send(request),
+          app.inject({ method: 'POST', url, payload: request }),
+        ]);
+        for (const r of responses) {
+          expect(r.statusCode).toBe(201);
+          expect(r.json()).toMatchObject({
+            hubId: 'hub-created',
+            instanceId: 'remote-created',
+            qrcode: latestQr,
+          });
+        }
+        expect(calls.filter((x) => x === connect)).toHaveLength(2);
+        singleCreate();
+      });
+      it.each([
+        'different-intent',
+        'expired',
+        'changed-id',
+        'connected',
+        'disabled',
+        'ambiguous',
+      ])('does not replay a 500 recovery for %s', async (mode) => {
+        const request = await simulateReconciliation();
+        if (mode === 'disabled') values.QR_CREATE_RELEASE_500_PRODUCT_IDS = '';
+        if (mode === 'changed-id') session!.id = 'replacement';
+        if (mode === 'connected') session!.status = 'open';
+        if (mode === 'expired' || mode === 'ambiguous')
+          await db.qrCreateDelivery.updateMany({
+            where: { provisioningId: 'intent-fixture' },
+            data:
+              mode === 'expired'
+                ? { expiresAt: new Date(0) }
+                : { state: 'ambiguous' },
+          });
+        const next = await send(mode === 'different-intent' ? retry : request);
+        expect(next.statusCode).toBe(409);
+        expect(
+          calls.some((path) => path.startsWith('/instance/connect/')),
+        ).toBe(false);
+        singleCreate();
+      });
+      async function freshInventory(mode: string) {
+        if (mode === 'legacy-unlimited') return;
+        const capacity = mode === 'capacity';
+        values.EVOLUTION_ALLOCATION_ENABLED = true;
+        values.EVOLUTION_INVENTORY_MAX_AGE_MS = 300000;
+        values.EVOLUTION_HEALTH_MAX_AGE_MS = 180000;
+        const original = await db.vpsProvider.findUniqueOrThrow({
+          where: { id: product.vpsProviderId },
+        });
+        const provider = {
+          ...original,
+          maxInstances: 100,
+          isHealthy: true,
+          lastHealthAt: new Date(),
+          inventoryStatus: 'ready',
+          inventoryObservedAt: new Date(Date.now() - 145000),
+          canonicalEndpoint: providerUrl,
+          identityStatus: 'verified',
+          inventoryRevision: 1,
+        };
+        (db.vpsProvider.findUnique as jest.Mock).mockResolvedValue(provider);
+        (db.vpsProvider.findUniqueOrThrow as jest.Mock).mockResolvedValue({
+          ...provider,
+          vps: { isActive: true },
+        });
+        Object.assign(db.vpsProvider, {
+          findMany: jest.fn().mockResolvedValue([]),
+        });
+        prisma.product.findUnique.mockResolvedValue({
+          ...product,
+          id: product.productId,
+          allocationMode: capacity ? 'capacity' : 'legacy',
+          allocationRevision: 1,
+        });
+        Object.assign(db.productEvolution, {
+          findMany: jest.fn().mockResolvedValue([
+            {
+              productId: product.productId,
+              vpsProviderId: product.vpsProviderId,
+              acceptingNewInstances: true,
+              allocationPriority: 1,
+            },
+          ]),
+        });
+        Object.assign(db.evolutionInventoryEntry, {
+          findMany: jest.fn().mockResolvedValue([]),
+        });
+        Object.assign(db.instanceProvisioning, {
+          findMany: jest.fn(async () => {
+            const current = await ticket();
+            return current &&
+              ['reserved', 'creating', 'uncertain', 'cleanup_pending'].includes(
+                current.state,
+              )
+              ? [current]
+              : [];
+          }),
+        });
+        Object.assign(db, {
+          evolutionReconciliation: {
+            findFirst: jest.fn().mockResolvedValue({
+              result: { inventoryRevision: 1, absentInstanceIds: [] },
+              collectionStartedAt: new Date(),
+            }),
+          },
+        });
+        const actual = new EvolutionInventoryService(
+          db,
+          second.get(AdapterResolverService),
+          second.get(ConfigService),
+        );
+        Object.assign(second.get(EvolutionInventoryService), {
+          isFresh: actual.isFresh.bind(actual),
+          readOccupancy: actual.readOccupancy.bind(actual),
+        });
+      }
+      async function released(mode: string) {
+        await fail(500, mode);
+        await afterDeadline();
+        for (let i = 0; i < 3; i++) await recover();
+        expect((await ticket()).state).toBe('released');
+      }
+      it.each(['capacity', 'legacy-limited', 'legacy-unlimited'])(
+        'requires a live lookup before reusing an automatically released name (%s)',
+        async (mode) => {
+          await released(mode);
+          session = {
+            id: 'late-session',
+            instanceName: name,
+            status: 'connecting',
+          };
+          const before = calls.length;
+          expect((await send()).statusCode).toBe(503);
+          expect(calls.slice(before)).toEqual([inventory]);
+          expect((await ticket()).state).toBe('released');
+          expect(db.instanceProvisioning.create).toHaveBeenCalledTimes(1);
+          expect(db.instance.create).not.toHaveBeenCalled();
+          expect(records(warningLog)).toContainEqual(
+            expect.objectContaining({
+              event: 'http500_preflight_refused',
+              reason: 'late_session',
+            }),
+          );
+          session = undefined;
+          expect((await send()).statusCode).toBe(201);
+          expect(calls.slice(before)).toEqual([inventory, inventory, create]);
+        },
+      );
+      it.each([206, 503])(
+        'does not skip a failed or partial check after release (%i)',
+        async (status) => {
+          await released('capacity');
+          responseStatuses[inventory] = status;
+          const before = calls.length;
+          expect((await send()).statusCode).toBe(503);
+          expect(calls.slice(before)).toEqual([inventory]);
+          expect(db.instanceProvisioning.create).toHaveBeenCalledTimes(1);
+          expect((await ticket()).state).toBe('released');
+        },
+      );
+      it('fences a change in release history between the fresh read and locked admission', async () => {
+        await released('capacity');
+        const service = second.get(EvolutionProvisioningService).http500;
+        const original = service.lastRelease.bind(service);
+        const previous = await original(db, product.productId, name);
+        jest
+          .spyOn(service, 'lastRelease')
+          .mockResolvedValueOnce(previous)
+          .mockResolvedValueOnce({ ...previous!, id: 'new-release' });
+        expect((await send()).statusCode).toBe(503);
+        expect(db.instanceProvisioning.create).toHaveBeenCalledTimes(1);
+        expect(calls.filter((x) => x === create)).toHaveLength(1);
+      });
+      it('checks the same request before conflict and admits one fresh create after four absences', async () => {
+        await fail();
+        const before = calls.length;
+        const next = send();
+        const pending = next.then((r) => r.statusCode);
+        await until(() => Promise.resolve(calls.length > before));
+        expect(
+          (await app.inject({ method: 'POST', url, payload })).statusCode,
+        ).toBe(503);
+        expect(await pending).toBe(201);
+        expect(calls.slice(before)).toEqual([
+          inventory,
+          inventory,
+          inventory,
+          inventory,
+          inventory,
+          create,
+        ]);
+        expect(db.instance.create).toHaveBeenCalledTimes(1);
+        expect((await ticket()).state).toBe('committed');
+        expect(records(warningLog)).toContainEqual(
+          expect.objectContaining({
+            event: 'http500_absent_released',
+            source: 'retry',
+            count: 4,
+          }),
+        );
+      }, 10000);
+      it('automatically releases a completed 500 across independent cycles even without a retry', async () => {
+        await fail();
+        await recover();
+        expect(await absenceCount()).toBeUndefined();
+        await afterDeadline();
+        for (let i = 1; i <= 2; i++) {
+          await recover();
+          expect(await absenceCount()).toBe(i);
+          expect((await ticket()).state).toBe('uncertain');
+        }
+        const before = calls.length;
+        await recover();
+        expect(calls.slice(before)).toEqual([inventory, inventory]);
+        expect(await ticket()).toMatchObject({
+          state: 'released',
+          linkProductId: null,
+          linkVpsProviderId: null,
+          encryptedRequest: null,
+          leaseOwner: null,
+          leaseExpiresAt: null,
+          errorCode: 'http500_absent_released',
+          outcomeEvidence: {
+            create: { status: 500, code: 'upstream_unclassified' },
+            recovery: { code: 'http500_absent_released', absences: 4 },
+          },
+        });
+        expect(await delivery()).toBeNull();
+        expect(db.instance.create).not.toHaveBeenCalled();
+        expect(calls.filter((x) => x === create)).toHaveLength(1);
+        expect(calls.some((x) => x.includes('/delete/'))).toBe(false);
+        await recover();
+        expect(
+          records(warningLog).filter(
+            (e) => e.event === 'http500_absent_released',
+          ),
+        ).toHaveLength(1);
+        expect((await send()).statusCode).toBe(201);
+      });
+      it.each([206, 503])(
+        'never counts a partial or failed inventory (%i) and resets the sequence',
+        async (status) => {
+          await fail();
+          await afterDeadline();
+          await recover();
+          expect(await absenceCount()).toBe(1);
+          responseStatuses[inventory] = status;
+          await recover();
+          expect(await absenceCount()).toBeUndefined();
+          responseStatuses[inventory] = 200;
+          await recover();
+          expect(await absenceCount()).toBe(1);
+          expect((await ticket()).state).toBe('uncertain');
+        },
+      );
+      it.each([
+        'destination',
+        'occupancy',
+        'product',
+        'instance',
+        'lease',
+        'revision',
+        'disabled',
+        'late-session',
+      ])('refuses release on the final check if %s changes', async (mode) => {
+        await fail();
+        await afterDeadline();
+        await recover();
+        await recover();
+        expect(await absenceCount()).toBe(2);
+        const adapter = second.get(EvolutionAdapter);
+        const fetch = adapter.fetchInstances.bind(adapter);
+        let lookups = 0;
+        jest
+          .spyOn(adapter, 'fetchInstances')
+          .mockImplementation(async (ctx) => {
+            if (++lookups === 2) {
+              if (mode === 'late-session')
+                session = {
+                  id: 'appeared',
+                  instanceName: name,
+                  status: 'connecting',
+                };
+              if (mode === 'disabled')
+                values.QR_CREATE_RELEASE_500_PRODUCT_IDS = '';
+              if (mode === 'instance')
+                (db.instance.findFirst as jest.Mock).mockResolvedValueOnce({
+                  id: 'already-bound',
+                });
+              if (mode === 'product')
+                prisma.product.findUnique.mockResolvedValue({
+                  ...product,
+                  id: product.productId,
+                  allocationRevision: 2,
+                });
+              if (mode === 'destination' || mode === 'occupancy') {
+                const provider = await db.vpsProvider.findUniqueOrThrow({
+                  where: { id: product.vpsProviderId },
+                });
+                (db.vpsProvider.findUnique as jest.Mock).mockResolvedValue({
+                  ...provider,
+                  [mode === 'destination'
+                    ? 'configurationRevision'
+                    : 'occupancyRevision']: 2,
+                });
+              }
+              if (mode === 'lease' || mode === 'revision')
+                await db.instanceProvisioning.update({
+                  where: { id: 'intent-fixture' },
+                  data:
+                    mode === 'lease'
+                      ? { leaseOwner: 'other' }
+                      : { revision: { increment: 1 } },
+                });
+            }
+            return fetch(ctx);
+          });
+        await recover();
+        expect(lookups).toBe(2);
+        expect((await ticket()).state).toBe('uncertain');
+        expect(await delivery()).toBeTruthy();
+        expect(calls.filter((x) => x === create)).toHaveLength(1);
+        expect(calls.some((x) => x.includes('/delete/'))).toBe(false);
+        expect(
+          records(warningLog).some(
+            (e) => e.event === 'http500_absent_released',
+          ),
+        ).toBe(false);
+      });
+      it('does not retroactively release a 500 recorded before activation', async () => {
+        await fail();
+        const row = await ticket();
+        const evidence = readEvidence(row.outcomeEvidence);
+        delete evidence.verifyHttp500;
+        await db.instanceProvisioning.update({
+          where: { id: row.id },
+          data: { outcomeEvidence: evidence },
+        });
+        await afterDeadline();
+        for (let i = 0; i < 4; i++) await recover();
+        expect((await ticket()).state).toBe('uncertain');
+        expect((await send()).statusCode).toBe(409);
+        expect(calls.filter((x) => x === create)).toHaveLength(1);
+      });
+      it('never recreates or deletes if a retry sees a remote session, and leaves recovery due', async () => {
+        await fail();
+        session = { id: 'other', instanceName: name, status: 'connecting' };
+        expect((await send()).statusCode).toBe(503);
+        const { revision, leaseExpiresAt } = await ticket();
+        expect((await send()).statusCode).toBe(503);
+        expect(await ticket()).toMatchObject({ revision, leaseExpiresAt });
+        await recover();
+        expect(
+          readEvidence((await ticket()).outcomeEvidence).recovery?.code,
+        ).toBe('remote_identity_insufficient');
+        expect(calls.filter((x) => x === create)).toHaveLength(1);
+        expect(calls.some((x) => x.includes('/delete/'))).toBe(false);
+      });
+      it('never returns a new success when the retry cannot read the inventory', async () => {
+        await fail();
+        responseStatuses[inventory] = 503;
+        expect((await send()).statusCode).toBe(503);
+        expect((await ticket()).state).toBe('uncertain');
+        expect(calls.filter((x) => x === create)).toHaveLength(1);
+        expect(calls.some((x) => x.includes('/delete/'))).toBe(false);
+      });
+      it('does not extend the exception to 502', async () => {
+        await fail(502);
+        await afterDeadline();
+        for (let i = 0; i < 4; i++) await recover();
+        expect((await ticket()).state).toBe('uncertain');
+        expect((await send()).statusCode).toBe(409);
+        expect(calls.filter((x) => x === create)).toHaveLength(1);
+      });
+      it('keeps regular conflicts for a different intent or a disabled product', async () => {
+        await fail();
+        expect((await send({ ...retry, token: 'another' })).statusCode).toBe(
+          409,
+        );
+        values.QR_CREATE_RELEASE_500_PRODUCT_IDS = 'other';
+        expect((await send()).statusCode).toBe(409);
+        expect(calls.filter((x) => x === create)).toHaveLength(1);
+      });
+    });
+    it.each(['absent', 'late', 'client-token', 'unavailable'])(
+      'keeps HTTP 500 distinct from the recovery outcome (%s)',
+      async (mode) => {
+        await setup();
+        values.EVOLUTION_RECOVERY_TIMEOUT_MS = 4000;
+        values.EVOLUTION_RECOVERY_INTERVAL_MS = 15000;
+        const errors = jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => undefined);
+        responseStatuses[create] = 500;
+        responseBody = {
+          status: 500,
+          error: 'Internal Server Error',
+          response: { message: ['sensitive-provider-text'] },
+        };
+        const original = session!;
+        session = undefined;
+        const request = {
+          ...retry,
+          token: mode === 'client-token' ? retry.token : undefined,
+        };
+        expect((await send(request)).statusCode).toBe(500);
+        const recovery = new EvolutionRecoveryService(
+          db,
+          second.get(EvolutionProvisioningService),
+          second.get(EvolutionInventoryService),
+          second.get(AdapterResolverService),
+          second.get(ConfigService),
+        );
+        const recover = async () => {
+          await db.instanceProvisioning.update({
+            where: { id: 'intent-fixture' },
+            data: { leaseExpiresAt: new Date(0) },
+          });
+          await recovery.recover('intent-fixture');
+        };
+        if (mode === 'unavailable')
+          responseStatuses['/instance/fetchInstances'] = 503;
+        for (let i = 0; i < 3; i++) {
+          await recover();
+          expect((await ticket()).state).toBe('uncertain');
+          expect(db.instance.create).not.toHaveBeenCalled();
+        }
+        const events = records(terminalLog, warningLog, errors);
+        const pending = events.filter(
+          (e) => e.event === 'evolution_provisioning_pending',
+        );
+        expect(pending[0]).toMatchObject({
+          provisioningId: 'intent-fixture',
+          decision: 'keep_reserved',
+          recoveryCode:
+            mode === 'unavailable'
+              ? 'recovery_failed'
+              : 'remote_absent_outcome_unknown',
+          remotePresence: mode === 'unavailable' ? 'indeterminate' : 'absent',
+        });
+        if (mode !== 'unavailable') expect(pending).toHaveLength(1);
+        expect(events).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              event: 'instance_create_failed',
+              upstreamStatusCode: 500,
+              code: 'upstream_unclassified',
+              provisioningId: 'intent-fixture',
+            }),
+            expect.objectContaining({
+              event: 'provider_call_finished',
+              operation: 'create',
+              upstreamStatusCode: 500,
+              level: 'ERROR',
+              provisioningId: 'intent-fixture',
+            }),
+            expect.objectContaining({
+              event: 'qr_request_finished',
+              statusCode: 500,
+              provisioningId: 'intent-fixture',
+            }),
+          ]),
+        );
+        const token = (JSON.parse(requestBodies[create]) as { token: string })
+          .token;
+        expect(JSON.stringify(events)).not.toContain(token);
+        expect(JSON.stringify(events)).not.toContain('sensitive-provider-text');
+        if (mode === 'late' || mode === 'client-token') {
+          session = { ...original, token };
+          await recover();
+          expect((await ticket()).state).toBe(
+            mode === 'late' ? 'committed' : 'uncertain',
+          );
+          expect(db.instance.create).toHaveBeenCalledTimes(
+            mode === 'late' ? 1 : 0,
+          );
+        }
+        expect(calls.filter((x) => x === create)).toHaveLength(1);
+        expect(calls.some((x) => x.includes('/delete/'))).toBe(false);
+      },
+    );
+    it('clears the temporary QR data and releases the name only on a proven rejection', async () => {
+      await setup();
+      session = undefined;
+      responseStatuses[create] = 400;
+      const success = responseBody;
+      const error = {
+        status: 400,
+        error: 'Bad Request',
+        response: { message: ['Invalid integration'] },
+      };
+      responseBody = error;
+      const rejected = await send();
+      expect(rejected.statusCode).toBe(400);
+      expect(rejected.json()).toEqual(error);
+      expect(await ticket()).toMatchObject({
+        state: 'failed',
+        leaseOwner: null,
+        encryptedRequest: null,
+        linkProductId: null,
+        linkVpsProviderId: null,
+      });
+      expect(
+        await db.qrCreateDelivery.findUnique({
+          where: { provisioningId: 'intent-fixture' },
+        }),
+      ).toBeNull();
+      expect(db.instance.create).not.toHaveBeenCalled();
+      expect(calls.filter((x) => x === create)).toHaveLength(1);
+      responseStatuses[create] = 201;
+      responseBody = success;
+      expect((await send()).statusCode).toBe(201);
+      expect(db.instance.create).toHaveBeenCalledTimes(1);
+      expect(calls.filter((x) => x === create)).toHaveLength(2);
+      expect(calls.some((x) => x.startsWith('/instance/delete/'))).toBe(false);
+    });
     it('preserves the real gateway error and keeps unknown outcomes reserved', async () => {
       await setup();
       responseStatuses[create] = 502;
@@ -1051,7 +1877,14 @@ describe('QR timeout — local HTTP integration', () => {
       });
       expect(warningLog).not.toHaveBeenCalled();
       const log = JSON.parse(
-        String((terminalLog.mock.calls as unknown[][])[0][0]),
+        String(
+          [
+            ...(terminalLog.mock.calls as unknown[][]),
+            ...(warningLog.mock.calls as unknown[][]),
+          ].find(([entry]) =>
+            String(entry).includes('qr_request_finished'),
+          )?.[0],
+        ),
       ) as Record<string, unknown>;
       expect(log).toMatchObject({
         timeoutMs: 3000,
@@ -1125,7 +1958,14 @@ describe('QR timeout — local HTTP integration', () => {
             ],
       );
       const log = JSON.parse(
-        String((terminalLog.mock.calls as unknown[][])[0][0]),
+        String(
+          [
+            ...(terminalLog.mock.calls as unknown[][]),
+            ...(warningLog.mock.calls as unknown[][]),
+          ].find(([entry]) =>
+            String(entry).includes('qr_request_finished'),
+          )?.[0],
+        ),
       ) as Record<string, unknown>;
       expect(log).toMatchObject({
         lastOperation: operation,

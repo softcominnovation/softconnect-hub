@@ -1,3 +1,4 @@
+import { CreateTrace } from '../../common/create-trace';
 import {
   BadGatewayException,
   BadRequestException,
@@ -118,8 +119,38 @@ export class InstanceService {
     );
     execution.productId = product.productId;
     const channel = execution.delivery;
-    const resume = () =>
-      this.provisioning.resumption.resume(product.productId, dto, execution);
+    const trace = execution.trace;
+    trace?.identify(product.productId, dto.instanceName, this.encryptionKeyHex);
+    trace?.emit('instance_create_received', {
+      eligible: !!channel,
+      profile: dto.qrcode === true ? 'qr' : 'create',
+    });
+    const resume = async () => {
+      try {
+        return await this.provisioning.resumption.resume(
+          product.productId,
+          dto,
+          execution,
+        );
+      } catch (error) {
+        trace?.emit(
+          'qr_resume_failed',
+          {
+            reason:
+              execution.reason ??
+              execution.failureSource ??
+              (error instanceof ConflictException
+                ? 'conflict'
+                : 'validation_failed'),
+          },
+          error instanceof ConflictException ||
+            execution.reason === 'client_disconnected'
+            ? 'warn'
+            : 'error',
+        );
+        throw error;
+      }
+    };
     if (channel) {
       const replay = await resume();
       if (replay) return replay;
@@ -136,9 +167,27 @@ export class InstanceService {
         const replay = await resume();
         if (replay) return replay;
       }
+      trace?.emit(
+        'instance_admission_failed',
+        {
+          reason:
+            execution.reason ??
+            execution.failureSource ??
+            (error instanceof ConflictException
+              ? 'conflict'
+              : 'admission_error'),
+        },
+        error instanceof ConflictException ? 'warn' : 'error',
+      );
       throw error;
     }
     const { ticket, payload } = prepared;
+    trace?.bind(ticket);
+    trace?.provider(ticket.vpsProviderId, prepared.provider.label);
+    trace?.emit('instance_reserved', {
+      toState: 'reserved',
+      revision: ticket.revision,
+    });
     if (channel) this.provisioning.resumption.observe(ticket, channel);
     const deadline = channel
       ? setTimeout(
@@ -155,6 +204,10 @@ export class InstanceService {
     try {
       const provider = await this.provisioning.markCreating(ticket, execution);
       execution.providerId = provider.id;
+      trace?.emit('instance_creating', {
+        fromState: 'reserved',
+        toState: 'creating',
+      });
       const ctx = this.provisioning.context(provider, execution);
       const adapter = this.adapterResolver.resolve(provider.adapterType);
       execution.assertActive();
@@ -167,11 +220,23 @@ export class InstanceService {
         ...(result.instanceId ? { remoteId: result.instanceId } : {}),
       };
       await this.provisioning.recordOutcome(ticket, execution.createOutcome);
+      trace?.emit('instance_create_outcome', {
+        result: execution.createOutcome.result,
+        code: execution.createOutcome.code,
+        upstreamStatusCode: execution.createOutcome.status,
+      });
       // Persist even when the caller disconnected after the remote success.
       const instance = await this.provisioning.recordCreated(ticket, result);
       execution.instanceId = instance.id;
-      if (execution.signal.aborted && !payload.webhook)
+      trace?.instance(instance.id, result.instanceId);
+      trace?.emit('instance_bound');
+      if (execution.signal.aborted && !payload.webhook) {
         await this.provisioning.finish(ticket);
+        trace?.emit('instance_committed', {
+          toState: 'committed',
+          reason: 'deadline',
+        });
+      }
       execution.assertActive();
       const response = {
         ...result,
@@ -183,9 +248,16 @@ export class InstanceService {
           where: { productId: product.productId },
         });
       } catch {
-        this.logger.warn(
-          'event=instance_default_proxy_unconfirmed reason=config_lookup_failed',
-        );
+        if (trace)
+          trace.emit(
+            'instance_default_proxy_unconfirmed',
+            { reason: 'config_lookup_failed' },
+            'warn',
+          );
+        else
+          this.logger.warn(
+            'event=instance_default_proxy_unconfirmed reason=config_lookup_failed',
+          );
       }
       if (payload.webhook && !adapter.applyInstanceDefaults)
         throw new BadGatewayException(
@@ -209,10 +281,19 @@ export class InstanceService {
               ticket,
               withoutRelayToken(applied.webhook),
             );
+          trace?.emit('instance_webhook_applied');
           if (applied.webhook !== undefined)
             response.webhook = withoutRelayToken(applied.webhook);
           if (applied.proxy !== undefined) response.proxy = applied.proxy;
-          if (applied.proxyFailure)
+          if (applied.proxy !== undefined)
+            trace?.emit('instance_default_proxy_confirmed');
+          if (applied.proxyFailure && trace)
+            trace.emit(
+              'instance_default_proxy_unconfirmed',
+              { reason: applied.proxyFailure, ...applied.proxyDiagnostics },
+              'warn',
+            );
+          else if (applied.proxyFailure)
             this.logger.warn(
               JSON.stringify({
                 event: 'instance_default_proxy_unconfirmed',
@@ -230,6 +311,11 @@ export class InstanceService {
               : new RequestTimeoutException('Request timeout');
           // A functional failure of a required default requires compensation.
           await this.provisioning.markCleanup(ticket);
+          trace?.emit(
+            'instance_cleanup_started',
+            { toState: 'cleanup_pending', reason: 'required_defaults_failed' },
+            'warn',
+          );
           try {
             execution.assertActive();
             await adapter.deleteInstance(ctx, dto.instanceName);
@@ -250,6 +336,10 @@ export class InstanceService {
             provider.id,
             ticket,
           );
+          trace?.emit('instance_cleanup_finished', {
+            toState: 'failed',
+            reason: 'cleanup_confirmed',
+          });
           throw new BadRequestException(
             'Falha ao aplicar configurações padrão — operação revertida.',
           );
@@ -275,7 +365,15 @@ export class InstanceService {
             },
           );
           if (applied.proxy !== undefined) response.proxy = applied.proxy;
-          if (applied.proxyFailure)
+          if (applied.proxy !== undefined)
+            trace?.emit('instance_default_proxy_confirmed');
+          if (applied.proxyFailure && trace)
+            trace.emit(
+              'instance_default_proxy_unconfirmed',
+              { reason: applied.proxyFailure, ...applied.proxyDiagnostics },
+              'warn',
+            );
+          else if (applied.proxyFailure)
             this.logger.warn(
               JSON.stringify({
                 event: 'instance_default_proxy_unconfirmed',
@@ -287,51 +385,75 @@ export class InstanceService {
               }),
             );
         } catch {
-          if (!execution.signal.aborted)
+          if (!execution.signal.aborted && trace)
+            trace.emit(
+              'instance_default_proxy_unconfirmed',
+              { reason: 'transport_error' },
+              'warn',
+            );
+          else if (!execution.signal.aborted)
             this.logger.warn(
               'event=instance_default_proxy_unconfirmed reason=transport_error',
             );
         }
       }
       await this.provisioning.finish(ticket, response);
+      trace?.emit('instance_committed', {
+        fromState: 'creating',
+        toState: 'committed',
+        clientDisconnected: channel?.disconnected === true,
+      });
       if (channel)
-        await this.provisioning.resumption.originalWrite(ticket, channel);
+        await this.provisioning.resumption.originalWrite(
+          {
+            ...ticket,
+            instanceId: instance.id,
+            providerInstanceId: result.instanceId ?? null,
+          },
+          channel,
+        );
       execution.assertActive();
       return response;
     } catch (error) {
       try {
         await this.provisioning.recordOutcome(ticket, execution.createOutcome);
       } catch {
-        this.logger.error(
-          `event=instance_create_evidence_failed provisioningId=${ticket.id}`,
-        );
+        if (trace) trace.emit('instance_create_evidence_failed', {}, 'error');
+        else
+          this.logger.error(
+            `event=instance_create_evidence_failed provisioningId=${ticket.id}`,
+          );
       }
-      this.logger.error(
-        JSON.stringify({
-          event: 'instance_create_failed',
-          provisioningId: ticket.id,
-          productId: ticket.productId,
-          providerId: ticket.vpsProviderId,
-          stage:
-            execution.createOutcome.result === 'succeeded'
-              ? 'finalization'
-              : 'create',
-          result: execution.createOutcome.result,
-          code: execution.createOutcome.code,
-          upstreamStatusCode: execution.createOutcome.status,
-          source: execution.reason ?? execution.failureSource,
-        }),
-      );
+      const details = {
+        provisioningId: ticket.id,
+        productId: ticket.productId,
+        providerId: ticket.vpsProviderId,
+        stage:
+          execution.createOutcome.result === 'succeeded'
+            ? 'finalization'
+            : 'create',
+        result: execution.createOutcome.result,
+        code: execution.createOutcome.code,
+        upstreamStatusCode: execution.createOutcome.status,
+        source: execution.reason ?? execution.failureSource,
+      };
+      if (trace) trace.emit('instance_create_failed', details, 'error');
+      else
+        this.logger.error(
+          JSON.stringify({ event: 'instance_create_failed', ...details }),
+        );
       throw error;
     } finally {
       clearTimeout(deadline);
       // Terminal states are untouched; uncertain work stays on the same host.
       try {
-        await this.provisioning.abandon(ticket);
+        await this.provisioning.abandon(ticket, trace, !!channel);
       } catch {
-        this.logger.error(
-          `event=instance_create_release_failed provisioningId=${ticket.id}`,
-        );
+        if (trace) trace.emit('instance_create_release_failed', {}, 'error');
+        else
+          this.logger.error(
+            `event=instance_create_release_failed provisioningId=${ticket.id}`,
+          );
       }
     }
   }
@@ -606,8 +728,29 @@ export class InstanceService {
       throw new NotFoundException(`Instância "${instanceId}" não encontrada`);
     }
 
-    await this.provisioning.assertDeletable(instance.id);
+    const trace = new CreateTrace('delete', {
+      instanceId: instance.id,
+      providerId: instance.vpsProviderId,
+      providerInstanceId: instance.providerInstanceId,
+    });
+    trace.identify(
+      product.productId,
+      instance.instanceName,
+      this.encryptionKeyHex,
+    );
+    trace.emit('instance_delete_requested');
+    try {
+      await this.provisioning.assertDeletable(instance.id);
+    } catch (error) {
+      trace.emit(
+        'instance_delete_refused',
+        { reason: 'admission_failed' },
+        'warn',
+      );
+      throw error;
+    }
     const ctx: ProviderContext = {
+      deletionTrace: trace,
       providerUrl: instance.vpsProvider.providerUrl,
       providerApiKey: decryptAES256GCM(
         instance.vpsProvider.providerApiKey,
@@ -624,27 +767,30 @@ export class InstanceService {
       await adapter.deleteInstance(ctx, instance.instanceName);
     } catch (err) {
       if (isProviderNotFoundError(err)) {
-        this.logger.warn(
-          `[delete] provider já não possui a instância "${instance.instanceName}" (instanceId=${instance.id}) — removendo registro órfão do Hub`,
+        trace.emit(
+          'instance_delete_absent',
+          { remotePresence: 'absent' },
+          'warn',
         );
       } else {
         const detail = extractErrorDetail(err);
-        this.logger.error(
-          `[delete] falha no provider — abortando remoção no Hub. instanceId=${instance.id} instanceName=${instance.instanceName} error=${detail}`,
-        );
+        trace.emit('instance_delete_failed', { stage: 'provider' }, 'error');
         throw new BadGatewayException(
           `Falha ao deletar a instância "${instance.instanceName}" no provider. O registro no Hub foi mantido para evitar dessincronização. Detalhe: ${detail}`,
         );
       }
     }
 
-    await this.provisioning.removeConfirmed(
-      instance.id,
-      product.productId,
-      instance.vpsProviderId,
-    );
-    this.logger.log(
-      `[delete] instanceId=${instance.id} productId=${product.productId} rowsDeleted=1`,
-    );
+    try {
+      await this.provisioning.removeConfirmed(
+        instance.id,
+        product.productId,
+        instance.vpsProviderId,
+      );
+    } catch (error) {
+      trace.emit('instance_delete_failed', { stage: 'local' }, 'error');
+      throw error;
+    }
+    trace.emit('instance_delete_confirmed', { count: 1 });
   }
 }

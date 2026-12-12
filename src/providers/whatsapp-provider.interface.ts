@@ -2,6 +2,7 @@ import type { QrRequestContext } from '../common/qr-request-context';
 import type { MediaRequestContext } from '../common/media-request-context';
 
 export interface ProviderContext {
+  deletionTrace?: import('../common/create-trace').CreateTrace;
   providerUrl: string;
   providerApiKey: string;
   execution?: QrRequestContext;

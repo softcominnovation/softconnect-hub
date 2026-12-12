@@ -1,3 +1,4 @@
+import { CreateTrace } from '../../common/create-trace';
 import {
   Injectable,
   HttpException,
@@ -11,6 +12,7 @@ import { readEvidence } from '../../common/create-outcome';
 import { PrismaService } from '../../prisma/prisma.service';
 import { QrRequestContext } from '../../common/qr-request-context';
 import { AdapterResolverService } from '../../providers/adapter-resolver.service';
+import { eligibleHttp500, http500Enabled } from './http500-release';
 import { EvolutionInventoryService } from './evolution-inventory.service';
 import { EvolutionProvisioningService } from './evolution-provisioning.service';
 import {
@@ -28,6 +30,10 @@ export class EvolutionRecoveryService
 {
   private readonly logger = new Logger(EvolutionRecoveryService.name);
   private timer?: NodeJS.Timeout;
+  private readonly summaries = new Map<
+    string,
+    { time: number; skipped: number }
+  >();
   private running = false;
   private stopped = false;
   private execution?: QrRequestContext;
@@ -96,11 +102,15 @@ export class EvolutionRecoveryService
     this.running = true;
     try {
       try {
-        await this.prisma.qrCreateDelivery.deleteMany({
+        const removed = await this.prisma.qrCreateDelivery.deleteMany({
           where: { expiresAt: { lte: new Date() } },
         });
+        if (removed.count)
+          new CreateTrace('purge').emit('qr_delivery_purged', {
+            count: removed.count,
+          });
       } catch {
-        this.logger.error('event=qr_delivery_purge_failed');
+        new CreateTrace('purge').emit('qr_delivery_purge_failed', {}, 'error');
       }
       const due = {
         OR: [{ leaseExpiresAt: null }, { leaseExpiresAt: { lte: new Date() } }],
@@ -147,7 +157,11 @@ export class EvolutionRecoveryService
         }
       }
     } catch {
-      this.logger.warn('event=evolution_recovery_scan_failed');
+      new CreateTrace('recovery').emit(
+        'evolution_recovery_scan_failed',
+        {},
+        'error',
+      );
     } finally {
       this.running = false;
     }
@@ -159,6 +173,9 @@ export class EvolutionRecoveryService
     budget?: QrRequestContext,
   ) {
     const execution = budget ?? this.budget();
+    const trace = (execution.trace ??= new CreateTrace('recovery', {
+      provisioningId: id,
+    }));
     if (!claimed) this.execution = execution;
     const timer = setTimeout(
       () => execution.abort('request_timeout'),
@@ -168,10 +185,30 @@ export class EvolutionRecoveryService
     try {
       ticket = claimed ?? (await this.claim(id, execution));
       if (!ticket) return;
+      trace.bind(ticket);
+      trace.identify(
+        ticket.productId,
+        ticket.instanceName,
+        this.config.get<string>('ENCRYPTION_KEY', ''),
+      );
+      const previous = this.summaries.get(id);
+      trace.quiet =
+        !claimed && !!previous && Date.now() - previous.time < 60000;
+      trace.emit('instance_recovery_claimed', {
+        revision: ticket.revision,
+        fromState: ticket.state,
+      });
       const evidence = readEvidence(ticket.outcomeEvidence);
       // An interrupted administrative DELETE needs a fresh observation and
       // confirmation. Recovery must not adopt or delete a replacement session.
-      if (evidence.deletion) return;
+      if (evidence.deletion) {
+        trace.emit(
+          'instance_recovery_refused',
+          { reason: 'deletion_in_progress' },
+          'warn',
+        );
+        return;
+      }
       if (
         !ticket.instanceId &&
         !ticket.providerInstanceId &&
@@ -182,6 +219,7 @@ export class EvolutionRecoveryService
       const provider = await this.prisma.vpsProvider.findUniqueOrThrow({
         where: { id: ticket.vpsProviderId },
       });
+      trace.provider(provider.id, provider.label);
       const payload = decodePayload(
         ticket.encryptedRequest,
         this.config.getOrThrow<string>('ENCRYPTION_KEY'),
@@ -189,21 +227,51 @@ export class EvolutionRecoveryService
       const adapter = this.adapters.resolve(provider.adapterType);
       const ctx = this.provisioning.context(provider, execution);
       execution.assertActive();
-      const rows = await adapter.fetchInstances(ctx);
+      const check500 =
+        !claimed &&
+        eligibleHttp500(ticket) &&
+        http500Enabled(this.config, ticket.productId);
+      const observation = check500
+        ? await this.provisioning.http500.observe(
+            ticket,
+            provider,
+            execution,
+            () => adapter.fetchInstances(ctx),
+            false,
+          )
+        : { rows: await adapter.fetchInstances(ctx) };
+      if (observation.released) {
+        this.summaries.delete(id);
+        ticket = null; // No lease remains after the release transaction.
+        return;
+      }
+      const { rows } = observation;
       const sessions = normalizeInventory(rows);
       const index = sessions.findIndex(
         (item) => item.instanceName === ticket!.instanceName,
       );
       // An empty snapshot after a possibly effective POST is not proof of failure.
       if (index < 0) {
-        if (ticket.state === 'cleanup_pending' && ticket.instanceId)
+        if (ticket.state === 'cleanup_pending' && ticket.instanceId) {
           await this.provisioning.removeConfirmed(
             ticket.instanceId,
             ticket.productId,
             ticket.vpsProviderId,
             ticket,
           );
-        else await this.pending(ticket, 'remote_absent_outcome_unknown');
+          trace.quiet = false;
+          trace.emit('instance_cleanup_finished', {
+            remotePresence: 'absent',
+            toState: 'failed',
+          });
+          this.summaries.delete(id);
+        } else
+          await this.pending(
+            ticket,
+            'remote_absent_outcome_unknown',
+            trace,
+            observation.absences,
+          );
         return;
       }
       const session = sessions[index];
@@ -218,14 +286,23 @@ export class EvolutionRecoveryService
       const uniqueToken =
         !payload.clientToken && payload.token === remoteToken(rows[index]);
       if (!session.providerInstanceId || (!knownId && !uniqueToken)) {
-        await this.pending(ticket, 'remote_identity_insufficient');
+        await this.pending(ticket, 'remote_identity_insufficient', trace);
         return;
       }
       if (
         ticket.providerInstanceId &&
         ticket.providerInstanceId !== session.providerInstanceId
-      )
+      ) {
+        await this.pending(ticket, 'remote_identity_insufficient', trace);
         return;
+      }
+      this.summaries.delete(id);
+      trace.quiet = false;
+      trace.emit('instance_recovery_observed', {
+        remotePresence: 'present',
+        providerInstanceId: session.providerInstanceId,
+        decision: 'identified',
+      });
       execution.assertActive();
       if (ticket.state === 'cleanup_pending') {
         await this.provisioning.assertOwned(ticket);
@@ -244,6 +321,8 @@ export class EvolutionRecoveryService
         instanceId: session.providerInstanceId,
         status: session.status ?? 'disconnected',
       });
+      trace.instance(instance.id, session.providerInstanceId);
+      trace.emit('instance_bound');
       if (!payload.webhookApplied && payload.webhook) {
         if (!adapter.applyInstanceDefaults) return;
         execution.assertActive();
@@ -268,6 +347,7 @@ export class EvolutionRecoveryService
           throw error;
         }
         await this.provisioning.markWebhookApplied(ticket, webhook);
+        trace.emit('instance_webhook_applied');
       }
       await this.provisioning.finish(ticket, {
         hubId: instance.id,
@@ -275,14 +355,24 @@ export class EvolutionRecoveryService
         instanceId: session.providerInstanceId,
         status: session.status ?? 'disconnected',
       });
+      trace.emit('instance_reconciled', {
+        fromState: ticket.state,
+        toState: 'committed',
+      });
     } catch {
+      trace.emit(
+        'instance_recovery_failed',
+        {
+          stage: ticket ? 'recovery' : 'claim',
+          source: execution.reason ?? execution.failureSource ?? 'local',
+        },
+        'error',
+      );
       if (ticket) {
         try {
-          await this.pending(ticket, 'recovery_failed');
+          await this.pending(ticket, 'recovery_failed', trace);
         } catch {
-          this.logger.error(
-            `event=evolution_recovery_evidence_failed provisioningId=${id}`,
-          );
+          trace.emit('evolution_recovery_evidence_failed', {}, 'error');
         }
       }
     } finally {
@@ -290,9 +380,9 @@ export class EvolutionRecoveryService
       if (this.execution === execution) this.execution = undefined;
       if (ticket) {
         try {
-          await this.provisioning.abandon(ticket);
+          await this.provisioning.abandon(ticket, trace);
         } catch {
-          this.logger.warn('event=evolution_recovery_release_failed');
+          trace.emit('evolution_recovery_release_failed', {}, 'error');
         }
       }
     }
@@ -300,12 +390,51 @@ export class EvolutionRecoveryService
 
   private async pending(
     ticket: NonNullable<Awaited<ReturnType<EvolutionRecoveryService['claim']>>>,
-    code: string,
+    code:
+      | 'recovery_failed'
+      | 'remote_absent_outcome_unknown'
+      | 'remote_identity_insufficient',
+    trace: CreateTrace,
+    absences?: number,
   ) {
-    if (await this.provisioning.noteRecovery(ticket, code))
-      this.logger.warn(
-        `event=evolution_provisioning_pending provisioningId=${ticket.id} code=${code} action=admin_resolution`,
-      );
+    const changed = await this.provisioning.noteRecovery(
+      ticket,
+      code,
+      absences,
+    );
+    const previous = this.summaries.get(ticket.id);
+    if (!changed && previous && trace.quiet && code !== 'recovery_failed') {
+      previous.skipped++;
+      return;
+    }
+    trace.quiet = false;
+    trace.emit(
+      'evolution_provisioning_pending',
+      {
+        code,
+        recoveryCode: code,
+        action:
+          eligibleHttp500(ticket) &&
+          http500Enabled(this.config, ticket.productId)
+            ? 'verify_again'
+            : 'admin_resolution',
+        decision: 'keep_reserved',
+        remotePresence:
+          code === 'remote_absent_outcome_unknown'
+            ? 'absent'
+            : code === 'remote_identity_insufficient'
+              ? 'present'
+              : 'indeterminate',
+        count: (changed ? 0 : (previous?.skipped ?? 0)) + 1,
+      },
+      code === 'recovery_failed' ? 'error' : 'warn',
+    );
+    this.summaries.delete(ticket.id);
+    if (this.summaries.size >= 512) {
+      const oldest = this.summaries.keys().next();
+      if (!oldest.done) this.summaries.delete(oldest.value);
+    }
+    this.summaries.set(ticket.id, { time: Date.now(), skipped: 0 });
   }
 
   private async claim(id: string, execution: QrRequestContext) {
@@ -313,7 +442,9 @@ export class EvolutionRecoveryService
       where: { id },
     });
     if (!candidate) return null;
-    return this.prisma.$transaction(async (tx) => {
+    execution.trace?.bind(candidate);
+    let expired = false;
+    const claimed = await this.prisma.$transaction(async (tx) => {
       await lockProvider(tx, candidate.vpsProviderId);
       const row = await tx.instanceProvisioning.findUniqueOrThrow({
         where: { id },
@@ -339,6 +470,7 @@ export class EvolutionRecoveryService
           },
         });
         await advanceOccupancy(tx, row.vpsProviderId);
+        expired = true;
         return null;
       }
       return tx.instanceProvisioning.update({
@@ -350,5 +482,19 @@ export class EvolutionRecoveryService
         },
       });
     });
+    if (!claimed)
+      execution.trace?.emit(
+        expired
+          ? 'instance_provisioning_state'
+          : 'instance_recovery_not_claimed',
+        expired
+          ? {
+              fromState: 'reserved',
+              toState: 'released',
+              reason: 'expired_before_send',
+            }
+          : { reason: 'not_available' },
+      );
+    return claimed;
   }
 }

@@ -95,6 +95,7 @@ export const configSchema = z
       .default(60000),
     QR_PROVIDER_TIMEOUT_MS: z.coerce.number().int().positive().default(50000),
     QR_CREATE_RESUME_PRODUCT_IDS: z.string().default(''),
+    QR_CREATE_RELEASE_500_PRODUCT_IDS: z.string().default(''),
     QR_CREATE_RESUME_WINDOW_MS: z.coerce
       .number()
       .int()

@@ -1,3 +1,4 @@
+import type { CreateTrace } from '../../common/create-trace';
 import type { PreparedMedia } from '../../modules/media/prepared-media';
 import { rejectedBeforeCreate } from '../../common/create-outcome';
 import { Optional } from '@nestjs/common';
@@ -216,6 +217,13 @@ export class EvolutionHttpService {
       execution.lastOperation = 'proxy';
       execution.callTimeoutMs = timeoutMs;
     }
+    const trace = execution?.trace;
+    const call = {
+      operation: 'proxy',
+      stage: method === 'post' ? 'set' : 'find',
+      timeoutMs,
+    };
+    trace?.emit('provider_call_started', call);
     try {
       const response = await this.client.request<T>({
         method,
@@ -225,12 +233,40 @@ export class EvolutionHttpService {
         timeout: timeoutMs,
         signal: controller.signal,
       });
+      trace?.emit('provider_call_finished', {
+        ...call,
+        durationMs: Math.round(performance.now() - startedAt),
+        upstreamStatusCode: response.status,
+        result: 'response',
+      });
       execution?.assertActive();
       // A busy event loop may settle the response before dispatching the timer.
       if (controller.signal.aborted || performance.now() >= callDeadlineAt)
         return { failure: 'timeout' };
       return { data: response.data };
     } catch (error) {
+      if (
+        error !== execution?.signal.reason &&
+        !(error instanceof QrTimeoutException)
+      )
+        trace?.emit(
+          'provider_call_finished',
+          {
+            ...call,
+            durationMs: Math.round(performance.now() - startedAt),
+            upstreamStatusCode: hasProviderResponse(error)
+              ? error.response.status
+              : undefined,
+            source:
+              execution?.reason ??
+              (controller.signal.aborted
+                ? 'timeout'
+                : hasProviderResponse(error)
+                  ? 'upstream_http'
+                  : 'transport_error'),
+          },
+          'error',
+        );
       execution?.assertActive();
       if (
         controller.signal.aborted ||
@@ -280,6 +316,7 @@ export class EvolutionHttpService {
     data?: unknown,
     params?: Record<string, string>,
     qr?: QrHttpOptions,
+    deletionTrace?: CreateTrace,
   ): Promise<T> {
     const lifecycle =
       /^\/instance\/(?:connect|restart|logout|delete)\/(.+)$/.exec(path);
@@ -291,7 +328,16 @@ export class EvolutionHttpService {
       lifecycle?.[1] ??
       (typeof createName === 'string' ? createName : undefined);
     const call = () =>
-      this.requestInternal<T>(method, vpsUrl, apiKey, path, data, params, qr);
+      this.requestInternal<T>(
+        method,
+        vpsUrl,
+        apiKey,
+        path,
+        data,
+        params,
+        qr,
+        deletionTrace,
+      );
     return name && this.maintenance
       ? this.maintenance.run(vpsUrl, name, call)
       : call();
@@ -305,6 +351,7 @@ export class EvolutionHttpService {
     data?: unknown,
     params?: Record<string, string>,
     qr?: QrHttpOptions,
+    deletionTrace?: CreateTrace,
   ): Promise<T> {
     if (qr)
       return this.requestQr<T>(method, vpsUrl, apiKey, path, data, params, qr);
@@ -314,11 +361,23 @@ export class EvolutionHttpService {
     let lastError: Error | null = null;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const startedAt = performance.now();
+      const call = {
+        operation: 'delete',
+        attempt: attempt + 1,
+        timeoutMs: this.legacyTimeoutMs,
+      };
+      deletionTrace?.emit('provider_call_started', call);
       try {
         const fullUrl = `${vpsUrl}${path}`;
-        this.logger.log(
-          `[evo:request] ${method.toUpperCase()} ${fullUrl}${data !== undefined ? ` body=${JSON.stringify(withoutRelayToken(data))}` : ''}`,
-        );
+        if (
+          !/^\/instance\/(?:create|connect|delete|fetchInstances)(?:\/|$)/.test(
+            path,
+          )
+        )
+          this.logger.log(
+            `[evo:request] ${method.toUpperCase()} ${fullUrl}${data !== undefined ? ` body=${JSON.stringify(withoutRelayToken(data))}` : ''}`,
+          );
         const response = await this.client.request<T>({
           method,
           url: `${vpsUrl}${path}`,
@@ -327,8 +386,30 @@ export class EvolutionHttpService {
           data: method !== 'get' && method !== 'delete' ? data : undefined,
         });
         this.recordSuccess(vpsUrl);
+        deletionTrace?.emit('provider_call_finished', {
+          ...call,
+          upstreamStatusCode: response.status,
+          durationMs: Math.round(performance.now() - startedAt),
+          result: 'response',
+        });
         return response.data;
       } catch (err) {
+        deletionTrace?.emit(
+          'provider_call_finished',
+          {
+            ...call,
+            durationMs: Math.round(performance.now() - startedAt),
+            upstreamStatusCode: hasProviderResponse(err)
+              ? err.response.status
+              : undefined,
+            source: hasProviderResponse(err)
+              ? 'upstream_http'
+              : 'transport_error',
+          },
+          hasProviderResponse(err) && err.response.status < 500
+            ? 'warn'
+            : 'error',
+        );
         if (hasProviderResponse(err)) {
           throw new HttpException(
             withoutRelayToken(err.response.data) as Record<string, unknown>,
@@ -461,6 +542,11 @@ export class EvolutionHttpService {
     try {
       this.checkCircuit(vpsUrl);
     } catch (error) {
+      execution.trace?.emit(
+        'provider_call_refused',
+        { operation, reason: 'circuit_open' },
+        'error',
+      );
       execution.failureSource = 'circuit_open';
       throw error;
     }
@@ -470,6 +556,10 @@ export class EvolutionHttpService {
     execution.lastOperation = operation;
     execution.callTimeoutMs = timeoutMs;
 
+    const startedAt = performance.now();
+    let status: number | undefined;
+    let source: string | undefined;
+    let responseType: string | undefined;
     try {
       if (operation === 'create' && execution.createOutcome) {
         execution.assertActive();
@@ -481,6 +571,7 @@ export class EvolutionHttpService {
           observedAt: new Date().toISOString(),
         };
       }
+      execution.trace?.emit('provider_call_started', { operation, timeoutMs });
       const response = await this.client.request<T>({
         method,
         url: `${vpsUrl}${path}`,
@@ -490,6 +581,10 @@ export class EvolutionHttpService {
         timeout: timeoutMs,
         signal: execution.signal,
       });
+      status = response.status;
+      if (operation === 'lookup' && path === '/instance/fetchInstances')
+        execution.completeInventory =
+          response.status === 200 && !response.headers?.['content-range'];
       // A received create response is evidence even if the caller has disconnected.
       // InstanceService persists it before checking the caller's deadline.
       if (operation === 'create' && execution.createOutcome)
@@ -504,6 +599,16 @@ export class EvolutionHttpService {
       this.recordSuccess(vpsUrl);
       return response.data;
     } catch (error) {
+      if (hasProviderResponse(error)) {
+        status = error.response.status;
+        responseType =
+          error.response.data === null
+            ? 'empty'
+            : Array.isArray(error.response.data)
+              ? 'array'
+              : typeof error.response.data;
+        source = 'upstream_http';
+      } else source = 'transport_error';
       if (
         operation === 'create' &&
         execution.createOutcome &&
@@ -550,6 +655,33 @@ export class EvolutionHttpService {
       throw error;
     } finally {
       clearTimeout(timer);
+      const failed = !!source || !!execution.reason;
+      execution.trace?.emit(
+        'provider_call_finished',
+        {
+          operation,
+          timeoutMs,
+          upstreamStatusCode: status,
+          responseType,
+          source: execution.reason ?? source ?? 'upstream_http',
+          durationMs: Math.round(performance.now() - startedAt),
+          clientDisconnected: execution.outcome?.statusCode === 499,
+          result:
+            operation === 'create'
+              ? execution.createOutcome?.result
+              : failed
+                ? 'failed'
+                : 'response',
+          code:
+            operation === 'create' ? execution.createOutcome?.code : undefined,
+        },
+        !failed
+          ? 'log'
+          : execution.reason === 'client_disconnected' ||
+              (status !== undefined && status < 500)
+            ? 'warn'
+            : 'error',
+      );
     }
   }
 }

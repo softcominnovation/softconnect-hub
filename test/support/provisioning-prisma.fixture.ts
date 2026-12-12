@@ -34,11 +34,22 @@ export function provisionPersistence<T>(target: T): T {
     findUnique: jest.fn(async () => operation),
     findUniqueOrThrow: jest.fn(async () => operation),
     create: jest.fn(async ({ data }) => {
-      operation = { id: 'intent-fixture', state: 'reserved', ...data };
+      operation = {
+        id: 'intent-fixture',
+        state: 'reserved',
+        revision: 0,
+        ...data,
+      };
       return operation;
     }),
     update: jest.fn(async ({ data }) => {
-      operation = { ...operation, ...data };
+      operation = {
+        ...operation,
+        ...data,
+        revision: data.revision?.increment
+          ? operation.revision + data.revision.increment
+          : (data.revision ?? operation.revision),
+      };
       return operation;
     }),
   };
@@ -73,6 +84,7 @@ export function enableDeliveryFixture(target: unknown) {
       const row = await read();
       if (
         !row ||
+        (where.id?.not && row.id === where.id.not) ||
         (where.productId && row.productId !== where.productId) ||
         (where.instanceName && row.instanceName !== where.instanceName) ||
         (where.state && !where.state.in.includes(row.state))
@@ -118,16 +130,37 @@ export function enableDeliveryFixture(target: unknown) {
             ? where.state !== delivery.state
             : !where.state.in.includes(delivery.state))) ||
         (where.expiresAt?.gt && where.expiresAt.gt >= delivery.expiresAt) ||
+        (where.expiresAt?.equals &&
+          +where.expiresAt.equals !== +delivery.expiresAt) ||
+        ['version', 'encryptedResult', 'abandonedAt', 'deliveredAt'].some(
+          (field) => {
+            const value = where[field];
+            if (value === undefined) return false;
+            if (value instanceof Date) return +value !== +delivery[field];
+            return value?.not === null
+              ? delivery[field] == null
+              : value !== (delivery[field] ?? null);
+          },
+        ) ||
         (where.provisioning &&
-          (where.provisioning.state !== row.state ||
-            where.provisioning.instanceId !== row.instanceId))
+          Object.entries(where.provisioning as Record<string, unknown>).some(
+            ([field, expected]: [string, any]) =>
+              expected?.not === null
+                ? row[field] == null
+                : expected !== row[field],
+          ))
       )
         return { count: 0 };
       delivery = { ...delivery, ...data };
       return { count: 1 };
     }),
     deleteMany: jest.fn(async ({ where }) => {
-      if (!delivery || delivery.expiresAt > where.expiresAt.lte)
+      if (
+        !delivery ||
+        (where.provisioningId &&
+          where.provisioningId !== delivery.provisioningId) ||
+        (where.expiresAt?.lte && delivery.expiresAt > where.expiresAt.lte)
+      )
         return { count: 0 };
       delivery = null;
       return { count: 1 };

@@ -1,5 +1,6 @@
 import { RequestTimeoutException } from '@nestjs/common';
 import type { CreateOutcome } from './create-outcome';
+import type { CreateTrace } from './create-trace';
 
 export const QR_FINISH_MARGIN_MS = 1000;
 
@@ -26,6 +27,9 @@ export interface QrCreateChannel {
   windowMs: number;
   requestId: string;
   watchWrite: (record: (finished: boolean) => void) => void;
+  trace?: CreateTrace;
+  closedBeforeWrite?: () => boolean;
+  abandonWrite?: Promise<Date | undefined>;
   onAbandon?: () => void;
   dispatched?: boolean;
   disconnected?: boolean;
@@ -43,9 +47,11 @@ export class QrRequestContext {
   productId?: string;
   calls = 0;
   lastOperation?: QrOperation;
+  completeInventory?: boolean;
   callTimeoutMs?: number;
   createOutcome?: CreateOutcome;
   delivery?: QrCreateChannel;
+  trace?: CreateTrace;
 
   disconnect() {
     this.finish(499, 'client_disconnected');

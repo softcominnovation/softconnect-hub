@@ -266,6 +266,7 @@ export class EvolutionAdapter implements WhatsAppProvider {
       ctx.execution
         ? { execution: ctx.execution, operation: 'delete' }
         : undefined,
+      ...(ctx.deletionTrace ? [ctx.deletionTrace] : []),
     );
   }
 

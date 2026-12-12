@@ -8,6 +8,7 @@ import {
   RequestTimeoutException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { CreateTrace } from '../create-trace';
 import { Reflector } from '@nestjs/core';
 import type { FastifyReply } from 'fastify';
 import {
@@ -250,6 +251,12 @@ export class TimeoutInterceptor implements NestInterceptor {
     const productId = (
       request as QrHttpRequest & { product?: { productId: string } }
     ).product?.productId;
+    if (dataCreate && productId) {
+      execution.trace = new CreateTrace('client', {
+        requestId: request.id,
+        productId,
+      });
+    }
     const products = this.config.get<string>(
       'QR_CREATE_RESUME_PRODUCT_IDS',
       '',
@@ -265,6 +272,12 @@ export class TimeoutInterceptor implements NestInterceptor {
         windowMs:
           this.config.get<number>('QR_CREATE_RESUME_WINDOW_MS', 30000) ?? 30000,
         requestId: request.id,
+        trace: execution.trace,
+        closedBeforeWrite: () =>
+          reply.raw.destroyed === true &&
+          reply.raw.headersSent === false &&
+          reply.raw.writableEnded === false &&
+          reply.raw.writableFinished === false,
         watchWrite: (record) => {
           const raw = reply.raw;
           const settled = (complete: boolean) => {
@@ -333,24 +346,37 @@ export class TimeoutInterceptor implements NestInterceptor {
         request.raw.removeListener('aborted', abandon);
         reply.raw.removeListener('close', onClose);
         inner?.unsubscribe();
-        this.logger.log(
-          JSON.stringify({
-            event: qr ? 'qr_request_finished' : 'instance_request_finished',
-            requestId: request.id,
-            route: request.routeOptions?.url,
-            profile: qr ? 'qr' : 'create',
-            durationMs: Math.round(execution.elapsedMs),
-            timeoutMs: execution.timeoutMs,
-            providerTimeoutMs: execution.providerTimeoutMs,
-            lastOperation: execution.lastOperation,
-            callTimeoutMs: execution.callTimeoutMs,
-            calls: execution.calls,
-            productId: execution.productId,
-            providerId: execution.providerId,
-            instanceId: execution.instanceId,
-            ...execution.outcome,
-          }),
-        );
+        const event = qr ? 'qr_request_finished' : 'instance_request_finished';
+        const summary = {
+          requestId: request.id,
+          route: request.routeOptions?.url,
+          profile: qr ? 'qr' : 'create',
+          durationMs: Math.round(execution.elapsedMs),
+          timeoutMs: execution.timeoutMs,
+          providerTimeoutMs: execution.providerTimeoutMs,
+          lastOperation: execution.lastOperation,
+          callTimeoutMs: execution.callTimeoutMs,
+          calls: execution.calls,
+          productId: execution.productId,
+          providerId: execution.providerId,
+          instanceId: execution.instanceId,
+          ...execution.outcome,
+        };
+        if (execution.trace) {
+          const status = summary.statusCode ?? 0;
+          execution.trace.emit(
+            event,
+            {
+              ...summary,
+              clientDisconnected: status === 499,
+              dispatched:
+                execution.delivery?.dispatched === true ||
+                (!!execution.createOutcome &&
+                  execution.createOutcome.result !== 'not_sent'),
+            },
+            status >= 500 ? 'error' : status >= 400 ? 'warn' : 'log',
+          );
+        } else this.logger.log(JSON.stringify({ event, ...summary }));
       };
     });
   }
