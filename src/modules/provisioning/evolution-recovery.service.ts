@@ -9,6 +9,8 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'node:crypto';
 import { readEvidence } from '../../common/create-outcome';
+import type { Http400Evidence } from '../../common/create-http400';
+import { Http400Recovery } from './http400-recovery';
 import { PrismaService } from '../../prisma/prisma.service';
 import { QrRequestContext } from '../../common/qr-request-context';
 import { AdapterResolverService } from '../../providers/adapter-resolver.service';
@@ -182,6 +184,7 @@ export class EvolutionRecoveryService
       execution.remainingMs,
     );
     let ticket: Awaited<ReturnType<EvolutionRecoveryService['claim']>> = null;
+    let check400: Http400Recovery | undefined;
     try {
       ticket = claimed ?? (await this.claim(id, execution));
       if (!ticket) return;
@@ -231,6 +234,18 @@ export class EvolutionRecoveryService
         !claimed &&
         eligibleHttp500(ticket) &&
         http500Enabled(this.config, ticket.productId);
+      if (
+        evidence.http400?.observedAt &&
+        evidence.create?.status === 400 &&
+        evidence.create.result === 'unknown' &&
+        evidence.create.code === 'upstream_unclassified' &&
+        ticket.state === 'uncertain' &&
+        !ticket.instanceId &&
+        !ticket.providerInstanceId
+      ) {
+        check400 = new Http400Recovery(ticket, evidence.http400, this.config);
+        execution.inspectInventory400 = check400.inspect.bind(check400);
+      }
       const observation = check500
         ? await this.provisioning.http500.observe(
             ticket,
@@ -252,6 +267,20 @@ export class EvolutionRecoveryService
       );
       // An empty snapshot after a possibly effective POST is not proof of failure.
       if (index < 0) {
+        if (
+          check400 &&
+          !claimed &&
+          (await check400.tryRelease(
+            this.prisma,
+            provider,
+            payload.request,
+            execution,
+          ))
+        ) {
+          this.summaries.delete(id);
+          ticket = null;
+          return;
+        }
         if (ticket.state === 'cleanup_pending' && ticket.instanceId) {
           await this.provisioning.removeConfirmed(
             ticket.instanceId,
@@ -271,6 +300,7 @@ export class EvolutionRecoveryService
             'remote_absent_outcome_unknown',
             trace,
             observation.absences,
+            check400?.result(),
           );
         return;
       }
@@ -286,7 +316,13 @@ export class EvolutionRecoveryService
       const uniqueToken =
         !payload.clientToken && payload.token === remoteToken(rows[index]);
       if (!session.providerInstanceId || (!knownId && !uniqueToken)) {
-        await this.pending(ticket, 'remote_identity_insufficient', trace);
+        await this.pending(
+          ticket,
+          'remote_identity_insufficient',
+          trace,
+          undefined,
+          check400?.result(),
+        );
         return;
       }
       if (
@@ -370,9 +406,16 @@ export class EvolutionRecoveryService
       );
       if (ticket) {
         try {
-          await this.pending(ticket, 'recovery_failed', trace);
+          await this.pending(
+            ticket,
+            'recovery_failed',
+            trace,
+            undefined,
+            check400?.result(true),
+          );
         } catch {
           trace.emit('evolution_recovery_evidence_failed', {}, 'error');
+          if (check400) ticket = null;
         }
       }
     } finally {
@@ -396,11 +439,13 @@ export class EvolutionRecoveryService
       | 'remote_identity_insufficient',
     trace: CreateTrace,
     absences?: number,
+    http400?: Http400Evidence,
   ) {
-    const changed = await this.provisioning.noteRecovery(
+    const { changed, http400: recorded } = await this.provisioning.noteRecovery(
       ticket,
       code,
       absences,
+      http400,
     );
     const previous = this.summaries.get(ticket.id);
     if (!changed && previous && trace.quiet && code !== 'recovery_failed') {
@@ -413,6 +458,7 @@ export class EvolutionRecoveryService
       {
         code,
         recoveryCode: code,
+        reason: recorded?.blocker,
         action:
           eligibleHttp500(ticket) &&
           http500Enabled(this.config, ticket.productId)
@@ -420,11 +466,12 @@ export class EvolutionRecoveryService
             : 'admin_resolution',
         decision: 'keep_reserved',
         remotePresence:
-          code === 'remote_absent_outcome_unknown'
+          recorded?.presence ??
+          (code === 'remote_absent_outcome_unknown'
             ? 'absent'
             : code === 'remote_identity_insufficient'
               ? 'present'
-              : 'indeterminate',
+              : 'indeterminate'),
         count: (changed ? 0 : (previous?.skipped ?? 0)) + 1,
       },
       code === 'recovery_failed' ? 'error' : 'warn',
@@ -473,9 +520,19 @@ export class EvolutionRecoveryService
         expired = true;
         return null;
       }
+      const evidence = row.leaseOwner
+        ? readEvidence(row.outcomeEvidence)
+        : undefined;
+      if (evidence?.http400?.observedAt && evidence.http400.generation) {
+        evidence.http400.generation = null;
+        evidence.http400.blocker = 'verification_interrupted';
+      }
       return tx.instanceProvisioning.update({
         where: { id },
         data: {
+          ...(evidence?.http400?.observedAt
+            ? { outcomeEvidence: evidence }
+            : {}),
           leaseOwner: randomUUID(),
           leaseExpiresAt: new Date(Date.now() + execution.remainingMs + 5000),
           revision: { increment: 1 },

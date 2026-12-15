@@ -11,6 +11,7 @@ import { PendingRelayEvent, Prisma } from '@prisma/client';
 import { Queue } from 'bullmq';
 import { createHash, timingSafeEqual, randomUUID } from 'node:crypto';
 import { lockProvider } from '../provisioning/evolution-locks';
+import { protectHttp400Webhook } from '../provisioning/http400-recovery';
 import { PrismaService } from '../../prisma/prisma.service';
 import { decryptAES256GCM, encryptAES256GCM } from '../../common/crypto.util';
 import { relaySourceIp, RelayRequestOrigin } from '../../common/relay-origin';
@@ -165,7 +166,11 @@ export class RelayIngressService implements OnModuleInit, OnModuleDestroy {
           },
         })
       : [];
+    const current =
+      !intentions.length ||
+      (await protectHttp400Webhook(this.prisma, this.config, intentions));
     const instance =
+      current &&
       instances.length === 1 &&
       (!identity.name || instances[0].instanceName === identity.name) &&
       (!identity.id || instances[0].providerInstanceId === identity.id) &&
@@ -173,6 +178,7 @@ export class RelayIngressService implements OnModuleInit, OnModuleDestroy {
         ? instances[0]
         : undefined;
     const intention =
+      current &&
       !instances.length &&
       intentions.length === 1 &&
       (!identity.name || intentions[0].instanceName === identity.name) &&

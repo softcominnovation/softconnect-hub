@@ -12,7 +12,10 @@ import { EvolutionInventoryService } from '../src/modules/provisioning/evolution
 import { EvolutionProvisioningService } from '../src/modules/provisioning/evolution-provisioning.service';
 import { EvolutionRecoveryService } from '../src/modules/provisioning/evolution-recovery.service';
 import { ProvisioningResolutionService } from '../src/modules/provisioning/provisioning-resolution.service';
-import { CreateOutcome } from '../src/common/create-outcome';
+import { RelayIngressService } from '../src/modules/queue/relay-ingress.service';
+import type { Queue } from 'bullmq';
+import { CreateOutcome, readEvidence } from '../src/common/create-outcome';
+import { diagnoseHttp400 } from '../src/common/create-http400';
 import { createServer } from 'node:http';
 import { AddressInfo } from 'node:net';
 import { Test } from '@nestjs/testing';
@@ -530,6 +533,243 @@ describe('Phase02 — PostgreSQL admission and recovery', () => {
       );
     },
   );
+
+  it.each([
+    'legacy',
+    'capacity',
+    'pending-webhook',
+    'receiving-webhook',
+    'inspecting',
+  ])(
+    'serializes proven 400 decisions and preserves relay evidence across clients (%s)',
+    async (mode) => {
+      const host = await provider(1);
+      const p = await product([host], mode === 'capacity');
+      const relayToken = randomUUID();
+      if (mode === 'receiving-webhook')
+        await prisma.vpsProvider.update({
+          where: { id: host.id },
+          data: { callbackTokenEncrypted: encryptAES256GCM(relayToken, key) },
+        });
+      config.set('QR_CREATE_RESUME_PRODUCT_IDS', p.id);
+      config.set('QR_CREATE_RELEASE_500_PRODUCT_IDS', p.id);
+      config.set('QR_CREATE_RELEASE_400_PRODUCT_IDS', p.id);
+      config.set('QR_CREATE_400_GENERATION', '2.3.7:' + randomUUID());
+      const execution = budget();
+      execution.delivery = {
+        windowMs: 30000,
+        requestId: randomUUID(),
+        watchWrite: jest.fn(),
+      };
+      const dto = {
+        instanceName: 'http400-' + p.id,
+        qrcode: true,
+        alwaysOnline: 'yes',
+      };
+      const { ticket } = await a.provisioning.prepare(p.id, dto, execution);
+      await a.provisioning.markCreating(ticket, execution);
+      const diagnostic = diagnoseHttp400(
+        {
+          status: 400,
+          error: 'Bad Request',
+          response: { message: [['alwaysOnline is not of a type(s) boolean']] },
+        },
+        dto,
+      );
+      await a.provisioning.recordOutcome(
+        ticket,
+        {
+          ...evidence('unknown', 'upstream_unclassified'),
+          status: 400,
+        },
+        diagnostic,
+      );
+      await a.provisioning.abandon(ticket);
+      if (mode === 'pending-webhook')
+        await prisma.pendingRelayEvent.create({
+          data: {
+            vpsProviderId: host.id,
+            instanceName: dto.instanceName,
+            encryptedPayload: 'synthetic',
+            originEvidence: { provisioningId: ticket.id },
+            state: 'waiting',
+          },
+        });
+      adapter.fetchInstances.mockImplementation((ctx) => {
+        ctx.execution?.inspectInventory400?.([], true);
+        return Promise.resolve([]);
+      });
+      await expire(ticket.id);
+      if (mode === 'receiving-webhook') {
+        const client = prisma.$extends({
+          query: {
+            pendingRelayEvent: {
+              async create({ args, query }) {
+                await b.recovery.recover(ticket.id);
+                const concurrent =
+                  await replica.instanceProvisioning.findUniqueOrThrow({
+                    where: { id: ticket.id },
+                  });
+                expect(concurrent.state).toBe('uncertain');
+                expect(
+                  readEvidence(concurrent.outcomeEvidence).http400?.blocker,
+                ).toBe('pending_webhook');
+                return query(args);
+              },
+            },
+          },
+        });
+        const ingress = new RelayIngressService(
+          client as unknown as PrismaService,
+          config,
+          {} as Queue,
+        );
+        await ingress.receiveAuthenticated(host.id, relayToken, {
+          instance: dto.instanceName,
+        });
+        await ingress.recoverPending();
+      } else if (mode === 'inspecting') {
+        adapter.fetchInstances.mockImplementationOnce(async () => {
+          await b.recovery.recover(ticket.id);
+          return [
+            {
+              instanceName: dto.instanceName,
+              id: 'seen-by-admin',
+              status: 'open',
+            },
+          ];
+        });
+        const inspected = await resolution().inspect(host.id, ticket.id);
+        expect(inspected.remote?.providerInstanceId).toBe('seen-by-admin');
+        await expire(ticket.id);
+        await b.recovery.recover(ticket.id);
+      } else {
+        await Promise.all([
+          a.recovery.recover(ticket.id),
+          b.recovery.recover(ticket.id),
+        ]);
+      }
+      const saved = await replica.instanceProvisioning.findUniqueOrThrow({
+        where: { id: ticket.id },
+      });
+      const block = readEvidence(saved.outcomeEvidence).http400;
+      if (mode === 'inspecting') {
+        expect(saved.state).toBe('uncertain');
+        expect(block).toMatchObject({
+          generation: null,
+          seenBefore: true,
+          blocker: 'admin_inspection',
+        });
+      } else if (mode === 'pending-webhook' || mode === 'receiving-webhook') {
+        expect(saved.state).toBe('uncertain');
+        expect(block?.blocker).toBe('pending_webhook');
+        expect(
+          await prisma.pendingRelayEvent.count({
+            where: { vpsProviderId: host.id, state: 'waiting' },
+          }),
+        ).toBe(1);
+      } else {
+        expect(saved).toMatchObject({
+          state: 'released',
+          leaseOwner: null,
+          linkProductId: null,
+          linkVpsProviderId: null,
+          encryptedRequest: null,
+        });
+        expect(block?.decision).toBe('released');
+        expect(
+          await prisma.qrCreateDelivery.count({
+            where: { provisioningId: ticket.id },
+          }),
+        ).toBe(0);
+        const next = await reserve(p, dto.instanceName, b);
+        expect(next.ticket.id).not.toBe(ticket.id);
+        await b.provisioning.abandon(next.ticket);
+      }
+      expect(adapter.createInstance).not.toHaveBeenCalled();
+      expect(adapter.deleteInstance).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps the HTTP 500 guard when a later HTTP 400 releases the same product and name', async () => {
+    const host = await provider(1);
+    const p = await product([host], true);
+    config.set('QR_CREATE_RESUME_PRODUCT_IDS', p.id);
+    config.set('QR_CREATE_RELEASE_500_PRODUCT_IDS', p.id);
+    config.set('QR_CREATE_RELEASE_400_PRODUCT_IDS', p.id);
+    config.set('QR_CREATE_400_GENERATION', '2.3.7:' + randomUUID());
+    const instanceName = 'interleaved-' + p.id;
+    adapter.fetchInstances.mockImplementation((ctx) => {
+      if (ctx.execution) {
+        ctx.execution.completeInventory = true;
+        ctx.execution.inspectInventory400?.([], true);
+      }
+      return Promise.resolve([]);
+    });
+    for (const status of [500, 400]) {
+      const execution = budget();
+      execution.delivery = {
+        windowMs: 30000,
+        requestId: randomUUID(),
+        watchWrite: jest.fn(),
+      };
+      const dto = {
+        instanceName,
+        qrcode: true,
+        alwaysOnline: status === 400 ? 'yes' : true,
+      };
+      const { ticket } = await a.provisioning.prepare(p.id, dto, execution);
+      await a.provisioning.markCreating(ticket, execution);
+      await a.provisioning.recordOutcome(
+        ticket,
+        { ...evidence('unknown', 'upstream_unclassified'), status },
+        status === 400
+          ? diagnoseHttp400(
+              {
+                status,
+                error: 'Bad Request',
+                response: {
+                  message: [['alwaysOnline is not of a type(s) boolean']],
+                },
+              },
+              dto,
+            )
+          : undefined,
+      );
+      await a.provisioning.abandon(ticket);
+      adapter.fetchInstances.mockClear();
+      for (let i = 0; i < (status === 500 ? 3 : 1); i++) {
+        await expire(ticket.id);
+        await b.recovery.recover(ticket.id);
+      }
+      const saved = await replica.instanceProvisioning.findUniqueOrThrow({
+        where: { id: ticket.id },
+      });
+      expect(saved.state).toBe('released');
+      const journal = readEvidence(saved.outcomeEvidence);
+      if (status === 500) {
+        expect(journal.http400).toBeUndefined();
+        expect(journal.recovery?.absences).toBe(4);
+      } else expect(journal.http400?.decision).toBe('released');
+      expect(adapter.fetchInstances).toHaveBeenCalledTimes(
+        status === 500 ? 4 : 1,
+      );
+    }
+    adapter.fetchInstances.mockImplementationOnce((ctx) => {
+      if (ctx.execution) ctx.execution.completeInventory = true;
+      return Promise.resolve([
+        { instanceName, id: randomUUID(), status: 'connecting' },
+      ]);
+    });
+    await expect(reserve(p, instanceName, b)).rejects.toMatchObject({
+      status: 503,
+    });
+    expect(
+      await db.instanceProvisioning.count({ where: { productId: p.id } }),
+    ).toBe(2);
+    expect(adapter.createInstance).not.toHaveBeenCalled();
+    expect(adapter.deleteInstance).not.toHaveBeenCalled();
+  });
 
   it.each([false, true])(
     'releases an opted-in absent HTTP 500 once across database clients (capacity=%s)',

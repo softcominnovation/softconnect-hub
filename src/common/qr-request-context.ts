@@ -1,5 +1,9 @@
 import { RequestTimeoutException } from '@nestjs/common';
 import type { CreateOutcome } from './create-outcome';
+import type {
+  Http400Diagnostic,
+  Http400TransportIssue,
+} from './create-http400';
 import type { CreateTrace } from './create-trace';
 
 export const QR_FINISH_MARGIN_MS = 1000;
@@ -48,6 +52,13 @@ export class QrRequestContext {
   calls = 0;
   lastOperation?: QrOperation;
   completeInventory?: boolean;
+  inspectInventory400?: (
+    data: unknown,
+    complete: boolean,
+    issue?: Http400TransportIssue,
+  ) => void;
+  captureHttp400?: boolean;
+  http400Diagnostic?: Http400Diagnostic;
   callTimeoutMs?: number;
   createOutcome?: CreateOutcome;
   delivery?: QrCreateChannel;

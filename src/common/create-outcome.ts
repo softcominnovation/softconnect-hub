@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { http400Schema } from './create-http400';
 
 // Only bounded, non-secret evidence belongs in the provisioning journal.
 const outcomeSchema = z.object({
@@ -20,6 +21,7 @@ export type CreateOutcome = z.infer<typeof outcomeSchema>;
 export const evidenceSchema = z.object({
   version: z.literal(1),
   create: outcomeSchema.optional(),
+  http400: http400Schema.optional().catch(undefined),
   // Written only at dispatch of opted-in QR requests. Older tickets have no authority to auto-release.
   verifyHttp500: z
     .object({

@@ -109,6 +109,8 @@ describe('resolução de uma sessão externa confirmada', () => {
         },
       },
       instanceProvisioning: {
+        findMany: () => [row],
+        findUnique: () => ({ ...row }),
         findFirst: ({
           where,
         }: {
@@ -138,7 +140,7 @@ describe('resolução de uma sessão externa confirmada', () => {
           row = {
             ...row,
             ...data,
-            revision: row.revision + 1,
+            revision: data.revision ? row.revision + 1 : row.revision,
           } as InstanceProvisioning;
           return { ...row };
         },
@@ -163,6 +165,152 @@ describe('resolução de uma sessão externa confirmada', () => {
       adapters,
       config,
     );
+  });
+
+  function prepareHttp400() {
+    const create = {
+      status: 400,
+      result: 'unknown',
+      code: 'upstream_unclassified',
+      observedAt: new Date(0).toISOString(),
+      deadlineAt: new Date(1).toISOString(),
+    };
+    const info = {
+      observedAt: create.observedAt,
+      version: 1,
+      policyVersion: 1,
+      generation: null,
+      mode: 'observe',
+      target: '1'.repeat(64),
+      configurationRevision: 3,
+      allocationRevision: 2,
+      seenBefore: false,
+      reason: 'unknown',
+      blocker: 'unknown_rejection',
+    };
+    row.outcomeEvidence = { version: 1, create, http400: info };
+    return { create, info };
+  }
+
+  function allowHttp400Release() {
+    const { create, info } = prepareHttp400();
+    row.outcomeEvidence = {
+      version: 1,
+      create,
+      http400: {
+        ...info,
+        mode: 'release',
+        generation: 'a'.repeat(64),
+        signature: 'evolution_237_schema_type',
+        shape: 'validation',
+        field: 'alwaysOnline',
+        reason: 'invalid_parameter',
+        decision: 'keep_reserved',
+        blocker: 'awaiting_check',
+      },
+    };
+    return create;
+  }
+
+  it.each(['present', 'absent', 'failure'])(
+    'protects a marked 400 before inspecting the origin (%s)',
+    async (mode) => {
+      const create = allowHttp400Release();
+      const updatedAt = new Date(0);
+      row.updatedAt = updatedAt;
+      adapter.fetchInstances.mockImplementationOnce(() => {
+        expect(row.outcomeEvidence).toMatchObject({
+          create,
+          http400: { generation: null, blocker: 'admin_inspection' },
+        });
+        if (mode === 'failure') throw new Error('unavailable');
+        return mode === 'present' ? [session] : [];
+      });
+      const inspection = service.inspect(host.id, row.id);
+      if (mode === 'failure')
+        await expect(inspection).rejects.toThrow('unavailable');
+      else
+        await expect(inspection).resolves.toEqual({
+          revision: 1,
+          providerRevision: 3,
+          remote:
+            mode === 'present'
+              ? {
+                  providerInstanceId: session.id,
+                  instanceName: session.instanceName,
+                  status: session.status,
+                }
+              : null,
+        });
+      expect(row).toMatchObject({
+        revision: 1,
+        updatedAt,
+        leaseOwner: null,
+        state: 'uncertain',
+        outcomeEvidence: {
+          create,
+          http400: {
+            generation: null,
+            blocker: 'admin_inspection',
+            seenBefore: mode === 'present',
+          },
+        },
+      });
+      const list = await service.list(host.id, { state: 'all', limit: 10 });
+      expect(list.items[0].evidence).toEqual({ version: 1, create });
+      expect(adapter.deleteInstance).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps the inspected revision valid for an explicit manual decision', async () => {
+    allowHttp400Release();
+    adapter.fetchInstances.mockResolvedValue([]);
+    const { revision } = await service.inspect(host.id, row.id);
+    const answer = await run({
+      action: 'release_absent',
+      expectedRevision: revision,
+    });
+    expect(answer.state).toBe('released');
+    expect(answer.evidence.http400).toBeUndefined();
+  });
+
+  it('keeps observation-only inspections read-only', async () => {
+    prepareHttp400();
+    const original = row;
+    await service.inspect(host.id, row.id);
+    expect(row).toBe(original);
+  });
+
+  it('keeps a failed manual resolution from authorizing a later automatic release', async () => {
+    const create = allowHttp400Release();
+    await expect(run({ action: 'release_absent' })).rejects.toThrow(
+      'Instância presente na Evolution',
+    );
+    expect(row.state).toBe('uncertain');
+    expect(row.outcomeEvidence).toMatchObject({
+      create,
+      http400: { generation: null, blocker: 'admin_resolution' },
+    });
+    expect(adapter.deleteInstance).not.toHaveBeenCalled();
+  });
+
+  it('preserves private 400 diagnostics on rewrite without returning them on admin routes', async () => {
+    const { create, info } = prepareHttp400();
+    for (const state of ['open', 'all'] as const) {
+      const list = await service.list(host.id, { state, limit: 10 });
+      expect(list.items[0].evidence).toEqual({ version: 1, create });
+    }
+    adapter.fetchInstances.mockResolvedValue([]);
+    const answer = await run({ action: 'release_absent' });
+    expect(answer.evidence.http400).toBeUndefined();
+    expect(row.outcomeEvidence).toMatchObject({
+      create,
+      http400: {
+        reason: info.reason,
+        decision: 'released',
+        presence: 'absent',
+      },
+    });
   });
 
   it('inspects without mutating and exposes only the identity and connection status', async () => {

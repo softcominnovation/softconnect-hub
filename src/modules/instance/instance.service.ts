@@ -413,7 +413,11 @@ export class InstanceService {
       return response;
     } catch (error) {
       try {
-        await this.provisioning.recordOutcome(ticket, execution.createOutcome);
+        await this.provisioning.recordOutcome(
+          ticket,
+          execution.createOutcome,
+          execution.http400Diagnostic,
+        );
       } catch {
         if (trace) trace.emit('instance_create_evidence_failed', {}, 'error');
         else
@@ -432,6 +436,7 @@ export class InstanceService {
         result: execution.createOutcome.result,
         code: execution.createOutcome.code,
         upstreamStatusCode: execution.createOutcome.status,
+        reason: execution.http400Diagnostic?.reason,
         source: execution.reason ?? execution.failureSource,
       };
       if (trace) trace.emit('instance_create_failed', details, 'error');

@@ -3,6 +3,9 @@ import { parseConsoleEvent } from '../../../test/support/console-event';
 import { EvolutionMediaService } from '../../adapters/evolution/evolution.media';
 import { EvolutionProvisioningService } from '../provisioning/evolution-provisioning.service';
 import { EvolutionRecoveryService } from '../provisioning/evolution-recovery.service';
+import { ProvisioningResolutionService } from '../provisioning/provisioning-resolution.service';
+import { RelayIngressService } from '../queue/relay-ingress.service';
+import type { Queue } from 'bullmq';
 import { EvolutionInventoryService } from '../provisioning/evolution-inventory.service';
 import {
   enableDeliveryFixture,
@@ -62,6 +65,7 @@ describe('QR timeout — local HTTP integration', () => {
   let proxyFindBody: unknown;
   let responseStatus: number;
   let responseStatuses: Record<string, number>;
+  let responseHeaders: Record<string, Record<string, string>>;
   let hang: boolean;
   let calls: string[];
   let requestBodies: Record<string, string>;
@@ -244,6 +248,8 @@ describe('QR timeout — local HTTP integration', () => {
       const respond = () => {
         res.statusCode = responseStatuses[path] ?? responseStatus;
         res.setHeader('Content-Type', 'application/json');
+        for (const [key, value] of Object.entries(responseHeaders[path] ?? {}))
+          res.setHeader(key, value);
         if (observePath && path.startsWith('/instance/fetchInstances')) {
           res.end(
             JSON.stringify(
@@ -291,6 +297,7 @@ describe('QR timeout — local HTTP integration', () => {
     proxyFindBody = null;
     responseStatus = 200;
     responseStatuses = {};
+    responseHeaders = {};
     hang = false;
     delays = {};
     stalledPaths = new Set();
@@ -533,6 +540,10 @@ describe('QR timeout — local HTTP integration', () => {
     }
     it('preserves a 10s disconnect, accepts a retry at 12s and returns the 14s result over HTTP', async () => {
       await setup();
+      values.QR_CREATE_RELEASE_400_PRODUCT_IDS = product.productId;
+      values.QR_CREATE_400_GENERATION =
+        '2.3.7:275c23ec-49b3-42ea-886c-abb098a600de';
+      values.QR_CREATE_RELEASE_500_PRODUCT_IDS = product.productId;
       delays[create] = 14000;
       values.QR_REQUEST_TIMEOUT_MS = 60000;
       values.QR_PROVIDER_TIMEOUT_MS = 50000;
@@ -1034,7 +1045,7 @@ describe('QR timeout — local HTTP integration', () => {
       );
       singleCreate();
     });
-    describe('opt-in HTTP 500 verification', () => {
+    describe('opt-in HTTP 500 verification and HTTP 400 isolation', () => {
       const inventory = '/instance/fetchInstances';
       async function fail(status = 500, mode = 'legacy-unlimited') {
         await setup();
@@ -1058,14 +1069,16 @@ describe('QR timeout — local HTTP integration', () => {
         responseBody = success;
         responseStatuses[create] = 201;
       }
-      const recover = async () => {
-        const service = new EvolutionRecoveryService(
+      const recoveryService = () =>
+        new EvolutionRecoveryService(
           db,
           second.get(EvolutionProvisioningService),
           second.get(EvolutionInventoryService),
           second.get(AdapterResolverService),
           second.get(ConfigService),
         );
+      const recover = async () => {
+        const service = recoveryService();
         await db.instanceProvisioning.update({
           where: { id: 'intent-fixture' },
           data: { leaseExpiresAt: new Date(0) },
@@ -1277,6 +1290,941 @@ describe('QR timeout — local HTTP integration', () => {
           readOccupancy: actual.readOccupancy.bind(actual),
         });
       }
+      describe('HTTP 400 recovery', () => {
+        const generation = '2.3.7:275c23ec-49b3-42ea-886c-abb098a600de';
+        const invalid = { ...retry, alwaysOnline: 'yes' };
+        const validation = {
+          status: 400,
+          error: 'Bad Request',
+          response: { message: [['alwaysOnline is not of a type(s) boolean']] },
+        };
+        const relay = jest.fn();
+        let errorLog: jest.SpyInstance;
+        async function submit(
+          body: unknown = validation,
+          mode = 'legacy-unlimited',
+          enabled = true,
+          beforeSend?: () => void,
+        ) {
+          await setup();
+          await freshInventory(mode);
+          values.QR_CREATE_RELEASE_500_PRODUCT_IDS = product.productId;
+          values.QR_CREATE_400_GENERATION = generation;
+          if (enabled)
+            values.QR_CREATE_RELEASE_400_PRODUCT_IDS =
+              'another, ' + product.productId;
+          values.EVOLUTION_RECOVERY_TIMEOUT_MS = 4000;
+          values.EVOLUTION_RECOVERY_INTERVAL_MS = 15000;
+          Object.assign(db, {
+            pendingRelayEvent: {
+              findFirst: relay.mockReset().mockResolvedValue(null),
+            },
+          });
+          errorLog = jest
+            .spyOn(Logger.prototype, 'error')
+            .mockImplementation(() => undefined);
+          delays[create] = 0;
+          session = undefined;
+          responseStatuses[create] = 400;
+          responseBody = body;
+          beforeSend?.();
+          const response = await send(invalid);
+          expect(response.statusCode).toBe(400);
+          expect(response.json()).toEqual(body);
+          expect((await ticket()).state).toBe('uncertain');
+          expect(calls.filter((x) => x === create)).toHaveLength(1);
+        }
+        const result = async () =>
+          readEvidence((await ticket()).outcomeEvidence);
+
+        const resolution = () =>
+          new ProvisioningResolutionService(
+            db,
+            second.get(EvolutionProvisioningService),
+            recoveryService(),
+            second.get(AdapterResolverService),
+            second.get(ConfigService),
+          );
+
+        it.each([true, false])(
+          'keeps the inspection veto when an older recovery finishes (expired=%s)',
+          async (expired) => {
+            await submit();
+            values.PROXY_TIMEOUT_MS = 10000;
+            if (expired) await afterDeadline();
+            const adapter = second.get(EvolutionAdapter);
+            const fetch = adapter.fetchInstances.bind(adapter);
+            let inspection:
+              | Awaited<ReturnType<ProvisioningResolutionService['inspect']>>
+              | undefined;
+            jest
+              .spyOn(adapter, 'fetchInstances')
+              .mockImplementationOnce(async (ctx) => {
+                const absent = await fetch(ctx);
+                session = {
+                  instanceName: name,
+                  id: 'seen-by-admin',
+                  status: 'open',
+                };
+                inspection = await resolution().inspect(
+                  product.vpsProviderId,
+                  'intent-fixture',
+                );
+                session = undefined;
+                return absent;
+              });
+            await recover();
+            expect(inspection).toMatchObject({
+              remote: { providerInstanceId: 'seen-by-admin' },
+            });
+            if (!expired) await afterDeadline();
+            await recover();
+            expect((await ticket()).state).toBe('uncertain');
+            expect((await result()).http400).toMatchObject({
+              decision: 'keep_reserved',
+              generation: null,
+              blocker: 'admin_inspection',
+              seenBefore: true,
+            });
+            expect(db.qrCreateDelivery.deleteMany).not.toHaveBeenCalled();
+            expect(calls.filter((x) => x === create)).toHaveLength(1);
+          },
+        );
+
+        function incoming(
+          eventCreate: jest.Mock,
+          authenticated: boolean,
+          candidates?: Awaited<ReturnType<typeof ticket>>[],
+        ) {
+          Object.assign(db.instanceProvisioning, {
+            findMany: jest.fn(
+              () => candidates ?? ticket().then((row) => [row]),
+            ),
+          });
+          Object.assign(db.pendingRelayEvent, { create: eventCreate });
+          Object.assign(db.vpsProvider, {
+            findMany: jest
+              .fn()
+              .mockResolvedValue(
+                candidates?.map((row) => ({ id: row.vpsProviderId })) ?? [
+                  { id: product.vpsProviderId },
+                ],
+              ),
+            updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+          });
+          const ingress = new RelayIngressService(
+            db,
+            second.get(ConfigService),
+            {} as Queue,
+          );
+          const body = { instance: name, event: 'connection.update' };
+          if (authenticated) {
+            (db.vpsProvider.findUnique as jest.Mock).mockResolvedValueOnce({
+              id: product.vpsProviderId,
+              adapterType: 'evolution',
+              callbackTokenEncrypted: 'fixture-encrypted',
+            });
+            return ingress.receiveAuthenticated(
+              product.vpsProviderId,
+              'fixture-key',
+              body,
+            );
+          }
+          return ingress.receiveLegacy('evolution', body, {
+            ip: '127.0.0.1',
+            headers: {},
+          });
+        }
+
+        it.each([true, false])(
+          'prevents release before webhook persistence finishes (authenticated=%s)',
+          async (authenticated) => {
+            await submit();
+            await afterDeadline();
+            let finish!: () => void;
+            const delayed = new Promise<void>((resolve) => {
+              finish = resolve;
+            });
+            const insert = jest.fn(() => delayed);
+            const event = incoming(insert, authenticated);
+            try {
+              await until(() =>
+                Promise.resolve(insert.mock.calls.length === 1),
+              );
+              await recover();
+              expect((await ticket()).state).toBe('uncertain');
+              expect((await result()).http400).toMatchObject({
+                generation: null,
+                blocker: 'pending_webhook',
+                decision: 'keep_reserved',
+              });
+              expect(insert.mock.calls).toMatchObject([
+                [
+                  {
+                    data: {
+                      state: 'waiting',
+                      originEvidence: {
+                        provisioningId: 'intent-fixture',
+                      },
+                    },
+                  },
+                ],
+              ]);
+            } finally {
+              finish();
+              await event;
+            }
+            await recover();
+            expect((await ticket()).state).toBe('uncertain');
+            expect(db.qrCreateDelivery.deleteMany).not.toHaveBeenCalled();
+          },
+        );
+
+        it('keeps a webhook veto across a failed write and a new recovery executor', async () => {
+          await submit();
+          await afterDeadline();
+          const insert = jest
+            .fn()
+            .mockRejectedValue(new Error('write interrupted'));
+          await expect(incoming(insert, true)).rejects.toThrow(
+            'write interrupted',
+          );
+          await recover();
+          expect((await result()).http400?.blocker).toBe('pending_webhook');
+          expect((await ticket()).state).toBe('uncertain');
+        });
+
+        it('does not overwrite an ingress veto with an older absence or stale log reason', async () => {
+          await submit();
+          const adapter = second.get(EvolutionAdapter);
+          const fetch = adapter.fetchInstances.bind(adapter);
+          const insert = jest.fn().mockResolvedValue({});
+          jest
+            .spyOn(adapter, 'fetchInstances')
+            .mockImplementationOnce(async (ctx) => {
+              const rows = await fetch(ctx);
+              await incoming(insert, false);
+              return rows;
+            });
+          await recover();
+          expect(insert).toHaveBeenCalledTimes(1);
+          expect(records(warningLog)).toContainEqual(
+            expect.objectContaining({
+              event: 'evolution_provisioning_pending',
+              reason: 'pending_webhook',
+            }),
+          );
+          await afterDeadline();
+          await recover();
+          expect((await ticket()).state).toBe('uncertain');
+          expect((await result()).http400?.blocker).toBe('pending_webhook');
+        });
+
+        it('keeps an ambiguous legacy event unbound and protects the matching 400', async () => {
+          await submit();
+          await afterDeadline();
+          const row = await ticket();
+          const insert = jest.fn().mockResolvedValue({});
+          await incoming(insert, false, [
+            row,
+            {
+              ...row,
+              id: 'other',
+              vpsProviderId: 'different-provider',
+              outcomeEvidence: null,
+            },
+          ]);
+          expect(insert.mock.calls).toMatchObject([
+            [{ data: { state: 'retained', errorCode: 'identity_unproven' } }],
+          ]);
+          expect(insert.mock.calls[0]).not.toHaveProperty(
+            '0.data.originEvidence.provisioningId',
+          );
+          await recover();
+          expect((await ticket()).state).toBe('uncertain');
+          expect((await result()).http400?.blocker).toBe('pending_webhook');
+        });
+
+        it('does not associate a callback or inspect a closed ticket from a stale read', async () => {
+          await submit();
+          await afterDeadline();
+          const stale = await ticket();
+          await recover();
+          expect((await ticket()).state).toBe('released');
+          (
+            db.instanceProvisioning.findFirst as jest.Mock
+          ).mockResolvedValueOnce(stale);
+          await expect(
+            resolution().inspect(product.vpsProviderId, stale.id),
+          ).rejects.toMatchObject({ status: 409 });
+          const insert = jest.fn().mockResolvedValue({});
+          await incoming(insert, false, [stale]);
+          expect(insert.mock.calls).toMatchObject([
+            [
+              {
+                data: {
+                  state: 'retained',
+                  errorCode: 'identity_unproven',
+                },
+              },
+            ],
+          ]);
+          expect(insert.mock.calls[0]).not.toHaveProperty(
+            '0.data.originEvidence.provisioningId',
+          );
+          expect((await ticket()).state).toBe('released');
+        });
+
+        it.each(['reserved', 'creating'])(
+          'keeps a webhook received while %s through the original 400',
+          async (stage) => {
+            const insert = jest.fn().mockResolvedValue({});
+            await submit(validation, 'legacy-unlimited', true, () => {
+              const service = second.get(EvolutionProvisioningService);
+              if (stage === 'reserved') {
+                const dispatch = service.markCreating.bind(service);
+                jest
+                  .spyOn(service, 'markCreating')
+                  .mockImplementationOnce(async (...args) => {
+                    (
+                      db.qrCreateDelivery.findUnique as jest.Mock
+                    ).mockResolvedValueOnce({
+                      provisioning: { product: { allocationRevision: 1 } },
+                    });
+                    await incoming(insert, false);
+                    return dispatch(...args);
+                  });
+              } else {
+                const record = service.recordOutcome.bind(service);
+                jest
+                  .spyOn(service, 'recordOutcome')
+                  .mockImplementationOnce(async (...args) => {
+                    await incoming(insert, false);
+                    return record(...args);
+                  });
+              }
+            });
+            expect(insert).toHaveBeenCalledTimes(1);
+            await afterDeadline();
+            await recover();
+            expect((await result()).http400).toMatchObject({
+              reason: 'invalid_parameter',
+              generation: null,
+              blocker: 'pending_webhook',
+            });
+            expect((await ticket()).state).toBe('uncertain');
+          },
+        );
+
+        it.each(['off', 'observe', 'unknown', '500'])(
+          'adds no webhook transaction outside an eligible release (%s)',
+          async (mode) => {
+            if (mode === 'observe')
+              values.QR_CREATE_OBSERVE_400_PRODUCT_IDS = product.productId;
+            if (mode === '500') {
+              values.QR_CREATE_400_GENERATION = generation;
+              values.QR_CREATE_RELEASE_400_PRODUCT_IDS = product.productId;
+              await fail(500);
+              Object.assign(db, {
+                pendingRelayEvent: {
+                  findFirst: relay.mockReset().mockResolvedValue(null),
+                },
+              });
+            } else
+              await submit(
+                mode === 'unknown' ? {} : validation,
+                'legacy-unlimited',
+                mode !== 'off',
+              );
+            const before = await ticket();
+            const insert = jest.fn().mockResolvedValue({});
+            (db.$transaction as jest.Mock).mockClear();
+            await incoming(insert, false);
+            expect(db.$transaction).not.toHaveBeenCalled();
+            expect(insert.mock.calls).toMatchObject([
+              [
+                {
+                  data: {
+                    state: 'waiting',
+                    originEvidence: { provisioningId: before.id },
+                  },
+                },
+              ],
+            ]);
+            expect(await ticket()).toEqual(before);
+          },
+        );
+        it.each(['legacy-unlimited', 'legacy-limited', 'capacity'])(
+          'keeps unknown 400 reserved across empty reads (%s)',
+          async (mode) => {
+            await submit(
+              {
+                status: 400,
+                error: 'Bad Request',
+                response: { message: ['private-error-text'] },
+              },
+              mode,
+            );
+            await afterDeadline();
+            const start = calls.length;
+            for (let i = 0; i < 5; i++) await recover();
+            expect(await result()).toMatchObject({
+              create: {
+                status: 400,
+                result: 'unknown',
+                code: 'upstream_unclassified',
+              },
+              recovery: { code: 'remote_absent_outcome_unknown' },
+              http400: {
+                reason: 'unknown',
+                shape: 'native',
+                presence: 'absent',
+                seenBefore: false,
+                blocker: 'unknown_rejection',
+                decision: 'keep_reserved',
+              },
+            });
+            expect(
+              JSON.stringify((await ticket()).outcomeEvidence),
+            ).not.toContain('private-error-text');
+            expect((await send(invalid)).statusCode).toBe(409);
+            expect(calls.slice(start)).toEqual(Array(5).fill(inventory));
+            expect(relay).not.toHaveBeenCalled();
+            expect(db.instance.create).not.toHaveBeenCalled();
+          },
+        );
+        it.each(['legacy-unlimited', 'legacy-limited', 'capacity'])(
+          'releases proven schema rejection once after the deadline (%s)',
+          async (mode) => {
+            await submit(validation, mode);
+            await recover();
+            expect((await result()).http400?.blocker).toBe('before_deadline');
+            expect((await send(invalid)).statusCode).toBe(409);
+            await afterDeadline();
+            const start = calls.length;
+            await recover();
+            expect(calls.slice(start)).toEqual([inventory]);
+            expect(await ticket()).toMatchObject({
+              state: 'released',
+              leaseOwner: null,
+              linkProductId: null,
+              linkVpsProviderId: null,
+              encryptedRequest: null,
+              errorCode: 'upstream_unclassified',
+            });
+            expect(await result()).toMatchObject({
+              create: { status: 400, code: 'upstream_unclassified' },
+              http400: {
+                decision: 'released',
+                presence: 'absent',
+                field: 'alwaysOnline',
+                reason: 'invalid_parameter',
+              },
+            });
+            expect((await result()).http400?.blocker).toBeUndefined();
+            expect(
+              await db.qrCreateDelivery.findUnique({
+                where: { provisioningId: 'intent-fixture' },
+              }),
+            ).toBeNull();
+            await recover();
+            expect(db.qrCreateDelivery.deleteMany).toHaveBeenCalledTimes(1);
+            expect(db.instance.create).not.toHaveBeenCalled();
+            expect(calls.filter((x) => x === create)).toHaveLength(1);
+            expect(calls.some((x) => x.includes('/delete/'))).toBe(false);
+            responseStatuses[create] = 201;
+            responseBody = {
+              instance: {
+                instanceName: name,
+                instanceId: 'after-release',
+                status: 'connecting',
+              },
+              qrcode: latestQr,
+            };
+            expect(
+              (await send({ ...retry, alwaysOnline: true })).statusCode,
+            ).toBe(201);
+            expect(calls.filter((x) => x === create)).toHaveLength(2);
+          },
+        );
+        it.each([
+          'observe',
+          'disabled',
+          'generation',
+          'partial',
+          'inconsistent',
+          'nested_name',
+          'nested_id',
+          'webhook',
+          'relay',
+          'ambiguous_delivery',
+          'expired_owner',
+          'changed_provider',
+          'interrupted',
+          'unverified',
+        ] as const)('blocks release on %s', async (scenario) => {
+          if (scenario === 'observe')
+            values.QR_CREATE_OBSERVE_400_PRODUCT_IDS = product.productId;
+          await submit();
+          await afterDeadline();
+          if (scenario === 'disabled')
+            values.QR_CREATE_RELEASE_400_PRODUCT_IDS = '';
+          if (scenario === 'generation')
+            values.QR_CREATE_400_GENERATION =
+              '2.3.7:275c23ec-49b3-42ea-886c-abb098a600df';
+          if (scenario === 'unverified') values.QR_CREATE_400_GENERATION = '';
+          if (scenario === 'partial') responseStatuses[inventory] = 206;
+          if (scenario === 'inconsistent')
+            session = Object.assign(
+              { instanceName: 'other', status: 'open', id: 'one' },
+              { name, instanceId: 'two' },
+            );
+          if (scenario === 'nested_name' || scenario === 'nested_id')
+            session = Object.assign(
+              { instanceName: 'other', status: 'open', id: 'one' },
+              {
+                instance: scenario === 'nested_name' ? { name } : { id: 'two' },
+              },
+            );
+          if (scenario === 'webhook')
+            relay.mockResolvedValue({ id: 'waiting-event' });
+          if (scenario === 'relay')
+            prisma.product.findUnique.mockResolvedValue({
+              ...product,
+              id: product.productId,
+              allocationMode: 'legacy',
+              allocationRevision: 1,
+              hubRelay: true,
+            });
+          if (scenario === 'ambiguous_delivery')
+            await db.qrCreateDelivery.updateMany({
+              where: { provisioningId: 'intent-fixture' },
+              data: { state: 'ambiguous' },
+            });
+          if (scenario === 'changed_provider') {
+            const host = await db.vpsProvider.findUniqueOrThrow({
+              where: { id: product.vpsProviderId },
+            });
+            (db.vpsProvider.findUnique as jest.Mock).mockResolvedValue({
+              ...host,
+              configurationRevision: 2,
+            });
+          }
+          if (scenario === 'expired_owner')
+            await db.instanceProvisioning.update({
+              where: { id: 'intent-fixture' },
+              data: { leaseOwner: 'lost' },
+            });
+          if (scenario === 'interrupted') responseStatuses[inventory] = 503;
+          await recover();
+          expect((await ticket()).state).toBe('uncertain');
+          expect((await result()).http400?.blocker).toBe(
+            {
+              observe: 'observe_only',
+              disabled: 'policy_changed',
+              generation: 'policy_changed',
+              partial: 'partial_inventory',
+              inconsistent: 'identity_conflict',
+              nested_name: 'identity_conflict',
+              nested_id: 'identity_conflict',
+              webhook: 'pending_webhook',
+              relay: 'relay_unconfirmed',
+              ambiguous_delivery: 'delivery_conflict',
+              expired_owner: 'verification_interrupted',
+              changed_provider: 'destination_changed',
+              interrupted: 'recovery_failed',
+              unverified: 'policy_changed',
+            }[scenario],
+          );
+          if (
+            [
+              'observe',
+              'disabled',
+              'generation',
+              'webhook',
+              'inconsistent',
+              'nested_name',
+              'nested_id',
+              'unverified',
+            ].includes(scenario)
+          ) {
+            values.QR_CREATE_OBSERVE_400_PRODUCT_IDS = '';
+            values.QR_CREATE_RELEASE_400_PRODUCT_IDS = product.productId;
+            values.QR_CREATE_400_GENERATION = generation;
+            session = undefined;
+            await recover();
+            if (scenario === 'webhook')
+              expect((await result()).http400?.blocker).toBe('pending_webhook');
+            expect((await ticket()).state).toBe('uncertain');
+          }
+          expect(db.qrCreateDelivery.deleteMany).not.toHaveBeenCalled();
+          expect(calls.filter((x) => x === create)).toHaveLength(1);
+        });
+        it('does not confuse activation of a different product or a prefix with opt-in', async () => {
+          values.QR_CREATE_RELEASE_400_PRODUCT_IDS =
+            'other,' + product.productId + '-copy';
+          values.QR_CREATE_OBSERVE_400_PRODUCT_IDS = 'other';
+          await submit(validation, 'legacy-unlimited', false);
+          expect((await result()).http400).toBeUndefined();
+        });
+        it('logs a sanitized creation reason and the decision without raw data', async () => {
+          await submit({
+            status: 400,
+            error: 'Bad Request',
+            response: {
+              message: ['This name "private-text" is already in use.'],
+            },
+          });
+          await afterDeadline();
+          await recover();
+          const events = records(terminalLog, warningLog, errorLog);
+          expect(events).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                event: 'instance_create_failed',
+                upstreamStatusCode: 400,
+                reason: 'name_conflict',
+                provisioningId: 'intent-fixture',
+              }),
+              expect.objectContaining({
+                event: 'evolution_provisioning_pending',
+                reason: 'unknown_rejection',
+                decision: 'keep_reserved',
+                provisioningId: 'intent-fixture',
+              }),
+            ]),
+          );
+          const stored = JSON.stringify([
+            events,
+            (await ticket()).outcomeEvidence,
+          ]);
+          expect(stored).not.toContain('private-text');
+          expect(stored).not.toContain(retry.token);
+        });
+        it.each([
+          'inventory',
+          'instance',
+          'allocation',
+          'lease',
+          'generation',
+        ] as const)(
+          'revalidates %s in the release transaction',
+          async (change) => {
+            await submit();
+            await afterDeadline();
+            const adapter = second.get(EvolutionAdapter);
+            const fetch = adapter.fetchInstances.bind(adapter);
+            jest
+              .spyOn(adapter, 'fetchInstances')
+              .mockImplementationOnce(async (ctx) => {
+                const rows = await fetch(ctx);
+                if (change === 'inventory')
+                  (
+                    db.evolutionInventoryEntry.findFirst as jest.Mock
+                  ).mockResolvedValueOnce({ instanceName: name });
+                if (change === 'instance')
+                  (db.instance.findFirst as jest.Mock).mockResolvedValueOnce({
+                    id: 'different',
+                  });
+                if (change === 'allocation')
+                  prisma.product.findUnique.mockResolvedValue({
+                    ...product,
+                    id: product.productId,
+                    allocationRevision: 2,
+                  });
+                if (change === 'lease')
+                  await db.instanceProvisioning.update({
+                    where: { id: 'intent-fixture' },
+                    data: { leaseOwner: 'another-owner' },
+                  });
+                if (change === 'generation')
+                  values.QR_CREATE_400_GENERATION = '';
+                return rows;
+              });
+            await recover();
+            expect((await ticket()).state).toBe('uncertain');
+            expect(await delivery()).toBeTruthy();
+            expect(
+              records(warningLog).some(
+                (e) => e.event === 'http400_rejection_released',
+              ),
+            ).toBe(false);
+          },
+        );
+        it('does not reclassify an old or disabled attempt', async () => {
+          await submit(validation, 'legacy-unlimited', false);
+          values.QR_CREATE_RELEASE_400_PRODUCT_IDS = product.productId;
+          await afterDeadline();
+          await recover();
+          expect((await ticket()).state).toBe('uncertain');
+          expect((await result()).http400).toBeUndefined();
+        });
+        it('remembers an observed identity even after it vanishes', async () => {
+          await submit();
+          await afterDeadline();
+          session = {
+            instanceName: name,
+            id: 'late',
+            status: 'open',
+            token: retry.token,
+          };
+          await recover();
+          expect((await result()).http400).toMatchObject({
+            presence: 'present',
+            seenBefore: true,
+          });
+          session = undefined;
+          await recover();
+          expect((await result()).http400).toMatchObject({
+            presence: 'absent',
+            seenBefore: true,
+            blocker: 'identity_conflict',
+          });
+          expect((await ticket()).state).toBe('uncertain');
+        });
+        it('reconciles a proven late identity but never replays a 400 as a 500', async () => {
+          await setup();
+          values.QR_CREATE_RELEASE_400_PRODUCT_IDS = product.productId;
+          values.QR_CREATE_RELEASE_500_PRODUCT_IDS = product.productId;
+          values.QR_CREATE_400_GENERATION = generation;
+          values.EVOLUTION_RECOVERY_TIMEOUT_MS = 4000;
+          values.EVOLUTION_RECOVERY_INTERVAL_MS = 15000;
+          responseStatuses[create] = 400;
+          responseBody = {
+            status: 400,
+            error: 'Bad Request',
+            response: { message: ['Invalid proxy'] },
+          };
+          session = undefined;
+          delays[create] = 0;
+          const original = { ...retry, token: undefined };
+          expect((await send(original)).statusCode).toBe(400);
+          const { token } = JSON.parse(requestBodies[create]) as {
+            token: string;
+          };
+          session = {
+            instanceName: name,
+            id: 'late-session',
+            status: 'connecting',
+            token,
+          };
+          await recover();
+          expect((await ticket()).state).toBe('committed');
+          expect((await result()).http400).toMatchObject({
+            reason: 'configuration_rejected',
+            decision: 'reconciled',
+            presence: 'present',
+            seenBefore: true,
+          });
+          expect((await send(original)).statusCode).toBe(409);
+          expect(calls.filter((x) => x === create)).toHaveLength(1);
+          expect(calls.some((x) => x.includes('/connect/'))).toBe(false);
+        });
+        it.each(['disabled', 'noQR', 'admin'] as const)(
+          'does not mark an ineligible %s creation',
+          async (mode) => {
+            await setup();
+            values.QR_CREATE_RELEASE_400_PRODUCT_IDS = product.productId;
+            values.QR_CREATE_400_GENERATION = generation;
+            if (mode === 'disabled')
+              values.QR_CREATE_RESUME_PRODUCT_IDS = 'other';
+            responseStatuses[create] = 400;
+            responseBody = validation;
+            session = undefined;
+            delays[create] = 0;
+            const response = await second.inject({
+              url:
+                mode === 'admin'
+                  ? '/api/v1/admin/products/' + product.productId + '/instances'
+                  : url,
+              method: 'POST',
+              payload: { ...invalid, qrcode: mode !== 'noQR' },
+            });
+            expect(response.statusCode).toBe(400);
+            expect((await result()).http400).toBeUndefined();
+            expect((await ticket()).state).toBe('uncertain');
+          },
+        );
+        it.each<[Record<string, string>, string]>([
+          [{ Age: '900', 'X-Cache': 'HIT' }, 'cached_response'],
+          [{ 'Cache-Status': 'edge; hit' }, 'cached_response'],
+          [{ 'CF-Cache-Status': 'STALE' }, 'cached_response'],
+          [{ 'Cache-Control': 'public, max-age=30' }, 'cached_response'],
+          [{ 'X-Pages': '2' }, 'partial_inventory'],
+          [{ 'X-Has-Next-Page': 'true' }, 'partial_inventory'],
+          [{ 'Content-Range': 'items 0-0/2' }, 'partial_inventory'],
+          [{ Link: '</private-location>; rel="next"' }, 'partial_inventory'],
+          [{ 'X-Cursor': 'private-cursor' }, 'partial_inventory'],
+          [
+            { 'X-Unfamiliar-Metadata': 'private-metadata' },
+            'unverified_response',
+          ],
+          [{ 'Content-Type': 'text/plain' }, 'unverified_response'],
+        ])(
+          'never treats inventory with %j as proof of absence',
+          async (headers, blocker) => {
+            await submit();
+            await afterDeadline();
+            const before = await ticket();
+            const start = calls.length;
+            responseHeaders[inventory] = headers;
+            await recover();
+            expect(await ticket()).toMatchObject({
+              state: 'uncertain',
+              encryptedRequest: before.encryptedRequest,
+              linkProductId: before.linkProductId,
+              linkVpsProviderId: before.linkVpsProviderId,
+            });
+            expect((await result()).http400).toMatchObject({
+              decision: 'keep_reserved',
+              presence: 'indeterminate',
+              blocker,
+            });
+            expect(
+              JSON.stringify((await ticket()).outcomeEvidence),
+            ).not.toContain('private-');
+            expect((await send(invalid)).statusCode).toBe(409);
+            expect(calls.slice(start)).toEqual([inventory]);
+            delete responseHeaders[inventory];
+            await recover();
+            expect((await ticket()).state).toBe('released');
+            expect(calls.slice(start)).toEqual([inventory, inventory]);
+          },
+        );
+        it.each<[Record<string, string>, string]>([
+          [{ Age: '0' }, 'cached_response'],
+          [{ 'X-Cache': 'HIT' }, 'cached_response'],
+          [{ 'X-Next-Page': '2' }, 'partial_response'],
+          [{ 'X-Unrecognized': 'private-header' }, 'unverified_response'],
+        ])(
+          'never authorizes a 400 with %j even after clean inventories',
+          async (headers, blocker) => {
+            await submit(validation, 'legacy-unlimited', true, () => {
+              responseHeaders[create] = headers;
+            });
+            await afterDeadline();
+            await recover();
+            await recover();
+            const evidence = (await result()).http400;
+            expect(evidence).toMatchObject({
+              generation: null,
+              blocker,
+              createIssue: blocker,
+              reason: 'invalid_parameter',
+              shape: 'validation',
+              field: 'alwaysOnline',
+            });
+            expect(evidence?.signature).toBeUndefined();
+            expect(JSON.stringify(evidence)).not.toContain('private-header');
+            expect((await ticket()).state).toBe('uncertain');
+          },
+        );
+        it.each(['POST', 'GET', 'round-trip'])(
+          'rejects redirected evidence even after a successful final response (%s)',
+          async (mode) => {
+            const hops: string[] = [];
+            const other = createServer((req, res) => {
+              req.resume();
+              hops.push(req.method + ' ' + req.url);
+              if (mode === 'round-trip') {
+                delete responseStatuses[inventory];
+                delete responseHeaders[inventory];
+                res.writeHead(302, { Location: providerUrl + inventory });
+                res.end();
+                return;
+              }
+              res.writeHead(mode === 'POST' ? 400 : 200, {
+                'Content-Type': 'application/json',
+              });
+              res.end(JSON.stringify(mode === 'POST' ? validation : []));
+            });
+            await new Promise<void>((resolve) =>
+              other.listen(0, '127.0.0.1', resolve),
+            );
+            try {
+              const location =
+                'http://127.0.0.1:' +
+                (other.address() as AddressInfo).port +
+                '/private-target';
+              await submit(validation, 'legacy-unlimited', true, () => {
+                if (mode !== 'POST') return;
+                responseStatuses[create] = 302;
+                responseHeaders[create] = { Location: location };
+              });
+              if (mode !== 'POST') {
+                responseStatuses[inventory] = 307;
+                responseHeaders[inventory] = { Location: location };
+              }
+              await afterDeadline();
+              await recover();
+              expect(hops).toEqual(['GET /private-target']);
+              const evidence = (await result()).http400;
+              expect(evidence?.blocker).toBe('redirected_response');
+              expect(JSON.stringify(evidence)).not.toContain('private-target');
+              expect((await ticket()).state).toBe('uncertain');
+              if (mode === 'POST') {
+                expect(evidence?.generation).toBeNull();
+                expect(evidence?.signature).toBeUndefined();
+                await recover();
+                expect((await ticket()).state).toBe('uncertain');
+              } else expect(evidence?.presence).toBe('indeterminate');
+            } finally {
+              other.closeAllConnections();
+              await new Promise<void>((resolve) =>
+                other.close(() => resolve()),
+              );
+            }
+          },
+        );
+        it('allows a complete direct JSON response with ordinary non-caching headers', async () => {
+          const headers = {
+            'Cache-Control':
+              'no-store, no-cache, must-revalidate, private, max-age=0',
+            Pragma: 'no-cache',
+            ETag: '"fixture"',
+            'Access-Control-Allow-Origin': '*',
+          };
+          await submit(validation, 'legacy-unlimited', true, () => {
+            responseHeaders[create] = headers;
+          });
+          responseHeaders[inventory] = headers;
+          await afterDeadline();
+          await recover();
+          expect((await ticket()).state).toBe('released');
+        });
+        it('retains a 400 authorized under the old policy without transport checks', async () => {
+          await submit();
+          await afterDeadline();
+          const evidence = await result();
+          await db.instanceProvisioning.update({
+            where: { id: 'intent-fixture' },
+            data: {
+              outcomeEvidence: {
+                ...evidence,
+                http400: { ...evidence.http400!, policyVersion: 1 },
+              },
+            },
+          });
+          await recover();
+          expect((await ticket()).state).toBe('uncertain');
+          expect((await result()).http400).toMatchObject({
+            policyVersion: 1,
+            generation: null,
+            blocker: 'policy_changed',
+          });
+        });
+        it('preserves the HTTP 500 journal and release policy with both flags enabled', async () => {
+          values.QR_CREATE_RELEASE_400_PRODUCT_IDS = product.productId;
+          values.QR_CREATE_400_GENERATION = generation;
+          await fail();
+          expect((await result()).http400).toBeUndefined();
+          expect((await result()).verifyHttp500).toBeDefined();
+          await afterDeadline();
+          for (let i = 0; i < 3; i++) await recover();
+          expect((await ticket()).errorCode).toBe('http500_absent_released');
+          expect(await absenceCount()).toBe(4);
+        });
+      });
       async function released(mode: string) {
         await fail(500, mode);
         await afterDeadline();

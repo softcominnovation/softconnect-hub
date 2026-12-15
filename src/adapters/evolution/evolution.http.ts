@@ -2,6 +2,8 @@ import type { CreateTrace } from '../../common/create-trace';
 import { writeConsoleEvent } from '../../common/console-event';
 import type { PreparedMedia } from '../../modules/media/prepared-media';
 import { rejectedBeforeCreate } from '../../common/create-outcome';
+import { diagnoseHttp400 } from '../../common/create-http400';
+import { http400ResponseIssue } from './http400-response';
 import { Optional } from '@nestjs/common';
 import { MaintenanceGuard } from '../../modules/maintenance/maintenance.guard';
 import { withoutRelayToken } from '../../modules/webhook/relay-configuration';
@@ -561,6 +563,17 @@ export class EvolutionHttpService {
     let status: number | undefined;
     let source: string | undefined;
     let responseType: string | undefined;
+    const checkCreate400 =
+      execution.captureHttp400 &&
+      operation === 'create' &&
+      method === 'post' &&
+      path === '/instance/create';
+    const checkInventory400 =
+      operation === 'lookup' && path === '/instance/fetchInstances'
+        ? execution.inspectInventory400
+        : undefined;
+    const url = `${vpsUrl}${path}`;
+    let redirected = false;
     try {
       if (operation === 'create' && execution.createOutcome) {
         execution.assertActive();
@@ -575,7 +588,12 @@ export class EvolutionHttpService {
       execution.trace?.emit('provider_call_started', { operation, timeoutMs });
       const response = await this.client.request<T>({
         method,
-        url: `${vpsUrl}${path}`,
+        url,
+        ...((checkCreate400 || checkInventory400) && {
+          beforeRedirect: () => {
+            redirected = true;
+          },
+        }),
         headers: { apikey: apiKey },
         params,
         data: method !== 'get' && method !== 'delete' ? data : undefined,
@@ -583,9 +601,17 @@ export class EvolutionHttpService {
         signal: execution.signal,
       });
       status = response.status;
-      if (operation === 'lookup' && path === '/instance/fetchInstances')
+      if (operation === 'lookup' && path === '/instance/fetchInstances') {
         execution.completeInventory =
           response.status === 200 && !response.headers?.['content-range'];
+        if (checkInventory400) {
+          const issue =
+            response.status === 200 && method === 'get' && !params
+              ? http400ResponseIssue(response, 'get', url, redirected)
+              : 'partial_response';
+          checkInventory400(response.data, !issue, issue);
+        }
+      }
       // A received create response is evidence even if the caller has disconnected.
       // InstanceService persists it before checking the caller's deadline.
       if (operation === 'create' && execution.createOutcome)
@@ -618,6 +644,21 @@ export class EvolutionHttpService {
         const rejected =
           hasProviderResponse(error) &&
           rejectedBeforeCreate(error.response.status, error.response.data);
+        if (
+          checkCreate400 &&
+          hasProviderResponse(error) &&
+          error.response.status === 400
+        ) {
+          const issue = params
+            ? 'unverified_response'
+            : http400ResponseIssue(error.response, 'post', url, redirected);
+          const diagnostic = diagnoseHttp400(error.response.data, data);
+          if (issue) {
+            delete diagnostic.signature;
+            diagnostic.createIssue = issue;
+          }
+          execution.http400Diagnostic = diagnostic;
+        }
         execution.createOutcome = {
           ...execution.createOutcome,
           result: rejected ? 'rejected' : 'unknown',

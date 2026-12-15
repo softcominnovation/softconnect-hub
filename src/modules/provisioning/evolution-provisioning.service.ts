@@ -16,6 +16,11 @@ import { relayWebhook } from '../webhook/relay-configuration';
 import { decryptAES256GCM, hashSHA256 } from '../../common/crypto.util';
 import { QrRequestContext } from '../../common/qr-request-context';
 import { CreateOutcome, readEvidence } from '../../common/create-outcome';
+import type {
+  Http400Diagnostic,
+  Http400Evidence,
+} from '../../common/create-http400';
+import { markHttp400, mergeHttp400Check } from './http400-recovery';
 import { canonicalEvolutionEndpoint } from '../../prisma/evolution-identity';
 import { ensureEvolutionLink } from '../../prisma/evolution-links';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -591,6 +596,17 @@ export class EvolutionProvisioningService {
         row.leaseExpiresAt.getTime() <= Date.now()
       )
         throw new ConflictException('Reserva não está disponível para envio');
+      const http400 = execution.delivery
+        ? markHttp400(this.config, row, provider, product.allocationRevision)
+        : undefined;
+      if (
+        http400?.mode === 'release' &&
+        readEvidence(row.outcomeEvidence).http400?.blocker === 'pending_webhook'
+      ) {
+        http400.generation = null;
+        http400.blocker = 'pending_webhook';
+      }
+      execution.captureHttp400 = !!http400;
       await tx.instanceProvisioning.update({
         where: { id: row.id },
         data: {
@@ -598,6 +614,7 @@ export class EvolutionProvisioningService {
           revision: { increment: 1 },
           outcomeEvidence: {
             version: 1,
+            ...(http400 ? { http400 } : {}),
             ...(execution.delivery &&
             provider.adapterType === 'evolution' &&
             http500Enabled(this.config, ticket.productId)
@@ -661,7 +678,11 @@ export class EvolutionProvisioningService {
     return recorded;
   }
 
-  async recordOutcome(ticket: ProvisioningTicket, outcome: CreateOutcome) {
+  async recordOutcome(
+    ticket: ProvisioningTicket,
+    outcome: CreateOutcome,
+    diagnostic?: Http400Diagnostic,
+  ) {
     await this.prisma.$transaction(async (tx) => {
       await lockProvider(tx, ticket.vpsProviderId);
       const current = await tx.instanceProvisioning.findUnique({
@@ -676,6 +697,29 @@ export class EvolutionProvisioningService {
         ['succeeded', 'rejected'].includes(evidence.create.result)
       )
         return;
+      if (evidence.http400) {
+        if (
+          diagnostic &&
+          outcome.status === 400 &&
+          outcome.result === 'unknown' &&
+          outcome.code === 'upstream_unclassified' &&
+          evidence.create?.code === 'dispatch_started'
+        ) {
+          evidence.http400 = {
+            ...evidence.http400,
+            ...diagnostic,
+            generation: diagnostic.createIssue
+              ? null
+              : evidence.http400.generation,
+            observedAt: outcome.observedAt,
+            decision: 'keep_reserved',
+            blocker:
+              evidence.http400.blocker ??
+              diagnostic.createIssue ??
+              (diagnostic.signature ? 'awaiting_check' : 'unknown_rejection'),
+          };
+        } else delete evidence.http400;
+      }
       await tx.instanceProvisioning.update({
         where: { id: row.id },
         data: {
@@ -691,12 +735,18 @@ export class EvolutionProvisioningService {
     ticket: ProvisioningTicket,
     code: string,
     absences?: number,
+    http400?: Http400Evidence,
   ) {
     return this.prisma.$transaction(async (tx) => {
       await lockProvider(tx, ticket.vpsProviderId);
       const row = await this.owned(tx, ticket);
       const evidence = readEvidence(row.outcomeEvidence);
-      const changed = evidence.recovery?.code !== code;
+      const previousBlocker = evidence.http400?.blocker;
+      if (http400 && evidence.http400)
+        evidence.http400 = mergeHttp400Check(evidence.http400, http400);
+      const changed =
+        evidence.recovery?.code !== code ||
+        previousBlocker !== evidence.http400?.blocker;
       await tx.instanceProvisioning.update({
         where: { id: row.id },
         data: {
@@ -711,7 +761,7 @@ export class EvolutionProvisioningService {
           revision: { increment: 1 },
         },
       });
-      return changed;
+      return { changed, http400: evidence.http400 };
     });
   }
 
@@ -761,10 +811,25 @@ export class EvolutionProvisioningService {
           payload.delivery.windowMs,
         );
       }
+      const evidence =
+        row.state === 'uncertain'
+          ? readEvidence(row.outcomeEvidence)
+          : undefined;
+      if (evidence?.http400?.observedAt && evidence.create?.status === 400) {
+        const info = evidence.http400;
+        info.presence = 'present';
+        info.checkedAt = new Date().toISOString();
+        info.seenBefore = true;
+        info.decision = 'reconciled';
+        delete info.blocker;
+      }
       await tx.instanceProvisioning.update({
         where: { id: row.id },
         data: {
           state: 'committed',
+          ...(evidence?.http400?.decision === 'reconciled'
+            ? { outcomeEvidence: evidence }
+            : {}),
           linkProductId: null,
           linkVpsProviderId: null,
           leaseOwner: null,
